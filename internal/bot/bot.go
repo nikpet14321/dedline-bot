@@ -53,6 +53,8 @@ type Bot struct {
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
 	lastRelogin time.Time
 
+	clock func() time.Time // только для тестов: подмена текущего времени
+
 	out func(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) // только для тестов: перехват отправки
 }
 
@@ -338,6 +340,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdCookie(ctx, m)
 	case "sso":
 		b.cmdSSO(ctx, m)
+	case "pin":
+		b.cmdPin(ctx, m)
 	case "status":
 		if b.isAdmin(m) {
 			b.replyScreen(m, b.statusScreen())
@@ -371,6 +375,7 @@ func (b *Bot) helpText(admin bool) string {
 /cookie &lt;значение&gt; — обновить сессию СДО
 /sso &lt;значение&gt; — подключить автоперезаход в СДО через SSO
 /status — состояние бота
+/pin — заново закрепить список дедлайнов в группе
 /check — проверить всё прямо сейчас`
 	}
 	return t

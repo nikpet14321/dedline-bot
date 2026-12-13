@@ -30,6 +30,9 @@ var reminders = []struct {
 	{"1h", time.Hour, "Остался 1 час"},
 }
 
+// urgentReminder — напоминания, которые приходят и в тихие часы.
+var urgentReminder = map[string]bool{"3h": true, "1h": true}
+
 // markPassed отмечает уже наступившие пороги, чтобы не слать по ним напоминания задним числом.
 func markPassed(d *storage.Deadline, now time.Time) {
 	if d.Sent == nil {
@@ -115,6 +118,8 @@ func (b *Bot) hasSession() bool {
 // ---------- дедлайны ----------
 
 func (b *Bot) checkDeadlines(ctx context.Context) {
+	b.flushQueued(ctx)         // утром — то, что отложили на тихие часы
+	defer b.updatePinned(ctx)  // закреплённый список в группе
 	defer b.sendReminders(ctx) // напоминания идут даже если СДО сейчас недоступна
 
 	if !b.hasSession() {
@@ -122,7 +127,7 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		return
 	}
 	loc := b.cfg.Location
-	now := time.Now().In(loc)
+	now := b.now()
 	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 	windowEnd := first.AddDate(0, b.cfg.MonthsAhead, 0)
 
@@ -226,7 +231,7 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		for _, d := range added {
 			sb.WriteString(deadlineLine(d, loc, now) + "\n")
 		}
-		b.sendGroupKB(ctx, sb.String(), notifyKeyboard(added, loc))
+		b.postGroup(ctx, sb.String(), notifyKeyboard(added, loc))
 	}
 	if len(moved) > 0 {
 		sort.Slice(moved, func(i, j int) bool { return moved[i].d.Time < moved[j].d.Time })
@@ -237,7 +242,7 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 			fmt.Fprintf(&sb, "%s\n   было: %s\n", deadlineLine(m.d, loc, now), shortDate(time.Unix(m.oldTime, 0).In(loc)))
 			ds = append(ds, m.d)
 		}
-		b.sendGroupKB(ctx, sb.String(), notifyKeyboard(ds, loc))
+		b.postGroup(ctx, sb.String(), notifyKeyboard(ds, loc))
 	}
 	if len(removed) > 0 {
 		sortDeadlines(removed)
@@ -253,7 +258,10 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 // sendReminders шлёт в общий чат напоминания по порогам 7д/3д/1д/3ч/1ч.
 func (b *Bot) sendReminders(ctx context.Context) {
 	loc := b.cfg.Location
-	now := time.Now().In(loc)
+	now := b.now()
+	// В тихие часы шлём только срочные напоминания (за 3 часа и за 1 час).
+	// Остальные не отмечаем отправленными — они уйдут утром с актуальным «осталось».
+	quiet := b.cfg.GroupChatID != 0 && b.quietAt(now)
 
 	type item struct {
 		d     storage.Deadline
@@ -275,6 +283,9 @@ func (b *Bot) sendReminders(ctx context.Context) {
 				}
 			}
 			if idx < 0 {
+				continue
+			}
+			if quiet && !urgentReminder[reminders[idx].key] {
 				continue
 			}
 			if !d.Sent[reminders[idx].key] {
@@ -453,6 +464,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 	var changes []string
 	var firstRun bool
 	var skipped bool
+	var oldLessons map[string]storage.Lesson
 	b.store.Update(func(s *storage.State) {
 		s.LastScheduleCheck = time.Now()
 		// Пустой ответ при непустом старом расписании — скорее всего сбой на сайте, а не отмена всех пар.
@@ -463,6 +475,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		firstRun = !s.ScheduleInit
 		if !firstRun {
 			changes = schedule.Diff(s.Lessons, lessons, b.cfg.Location)
+			oldLessons = s.Lessons
 		}
 		s.Lessons = lessons
 		s.ScheduleWeeks = cal.Weeks
@@ -480,6 +493,12 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 	}
 	if len(changes) == 0 {
 		return
+	}
+	// Группе — только то, что касается сегодня и завтра; полный список — владельцу.
+	if b.cfg.GroupChatID != 0 {
+		if text, kb := b.scheduleGroupNotice(oldLessons, lessons); text != "" {
+			b.postGroup(ctx, text, kb)
+		}
 	}
 	const maxShown = 25
 	head := fmt.Sprintf("🗓 <b>Изменения в расписании %s</b> (%d)\n\n", esc(group), len(changes))

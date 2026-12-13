@@ -33,6 +33,9 @@ type Config struct {
 	MonthsAhead      int           // на сколько месяцев вперёд смотреть календарь СДО
 	Jitter           float64       // случайный разброс интервалов: 0.3 = ±30%
 
+	// Тихие часы для чата группы (минуты от полуночи). QuietFrom == QuietTo — выключены.
+	QuietFrom, QuietTo int
+
 	Location *time.Location
 }
 
@@ -82,6 +85,9 @@ func Load(envFile string) (*Config, error) {
 		return nil, fmt.Errorf("JITTER: разброс должен быть от 0 до 90 (процентов), получено %d", jitter)
 	}
 	c.Jitter = float64(jitter) / 100
+	if c.QuietFrom, c.QuietTo, err = ParseQuietHours(get("QUIET_HOURS", "23-8")); err != nil {
+		return nil, fmt.Errorf("QUIET_HOURS: %w", err)
+	}
 	months, err := getInt("MONTHS_AHEAD", 3)
 	if err != nil {
 		return nil, err
@@ -167,4 +173,38 @@ func loadDotEnv(path string) error {
 		}
 	}
 	return sc.Err()
+}
+
+// ParseQuietHours разбирает «23-8», «23:30-07:45» или «off» в минуты от полуночи.
+func ParseQuietHours(v string) (from, to int, err error) {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "off" || v == "0" || v == "нет" {
+		return 0, 0, nil
+	}
+	a, b, ok := strings.Cut(v, "-")
+	if !ok {
+		return 0, 0, fmt.Errorf("ожидается вида 23-8 или 23:00-08:00 (или off), получено %q", v)
+	}
+	if from, err = parseClock(a); err != nil {
+		return 0, 0, err
+	}
+	if to, err = parseClock(b); err != nil {
+		return 0, 0, err
+	}
+	return from, to, nil
+}
+
+func parseClock(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	h, m, _ := strings.Cut(s, ":")
+	hh, err1 := strconv.Atoi(h)
+	mm := 0
+	var err2 error
+	if m != "" {
+		mm, err2 = strconv.Atoi(m)
+	}
+	if err1 != nil || err2 != nil || hh < 0 || hh > 24 || mm < 0 || mm > 59 || (hh == 24 && mm > 0) {
+		return 0, fmt.Errorf("непонятное время %q", s)
+	}
+	return (hh*60 + mm) % (24 * 60), nil
 }

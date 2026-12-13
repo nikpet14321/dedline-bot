@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,6 +134,9 @@ type fakeTelegram struct {
 	mu   sync.Mutex
 	reqs []url.Values
 	path []string
+
+	nextID  int               // message_id для следующего sendMessage
+	failing map[string]string // метод → текст ошибки, которой ответить
 }
 
 func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
@@ -142,11 +146,22 @@ func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
 	f.reqs = append(f.reqs, r.Form)
 	f.path = append(f.path, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
 	f.mu.Unlock()
-	if strings.HasSuffix(r.URL.Path, "/getMe") {
+	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	f.mu.Lock()
+	failMsg, fail := f.failing[method]
+	f.nextID++
+	id := 100 + f.nextID
+	f.mu.Unlock()
+	switch {
+	case fail:
+		fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, failMsg)
+	case method == "getMe":
 		io.WriteString(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"t","username":"test_bot"}}`)
-		return
+	case method == "sendMessage":
+		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":0,"chat":{"id":%s,"type":"group"}}}`, id, r.Form.Get("chat_id"))
+	default:
+		io.WriteString(w, `{"ok":true,"result":true}`)
 	}
-	io.WriteString(w, `{"ok":true,"result":true}`)
 }
 
 func (f *fakeTelegram) last(method string) url.Values {

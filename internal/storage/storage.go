@@ -57,6 +57,13 @@ type WeekMark struct {
 	End   string `json:"end"`
 }
 
+// QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
+type QueuedMsg struct {
+	Text string          `json:"text"`
+	KB   json.RawMessage `json:"kb,omitempty"` // инлайн-кнопки (tgbotapi.InlineKeyboardMarkup)
+	At   time.Time       `json:"at"`
+}
+
 type State struct {
 	MoodleSession string `json:"moodle_session"`
 	SessionDead   bool   `json:"session_dead"` // о протухшей сессии уже предупредили
@@ -80,11 +87,20 @@ type State struct {
 	Lessons           map[string]Lesson `json:"lessons"`
 	ScheduleWeeks     []WeekMark        `json:"schedule_weeks"`
 
-	LastDeadlineCheck time.Time         `json:"last_deadline_check"`
-	LastCoursesCheck  time.Time         `json:"last_courses_check"`
-	LastScheduleCheck time.Time         `json:"last_schedule_check"`
-	LastErrors        map[string]string `json:"last_errors"`
-	ErrorStreak       map[string]int    `json:"error_streak"` // сколько проверок подряд падает с ошибкой
+	LastDeadlineCheck time.Time `json:"last_deadline_check"`
+	LastCoursesCheck  time.Time `json:"last_courses_check"`
+	LastScheduleCheck time.Time `json:"last_schedule_check"`
+	// Закреплённое в группе сообщение со списком дедлайнов.
+	PinnedChat int64  `json:"pinned_chat,omitempty"`
+	PinnedID   int    `json:"pinned_id,omitempty"`
+	PinnedSig  string `json:"pinned_sig,omitempty"` // что в нём сейчас (чтобы не править без нужды)
+	PinWarned  bool   `json:"pin_warned,omitempty"` // уже просили дать право закреплять
+
+	// Сообщения в группу, отложенные на время тихих часов.
+	Queued []QueuedMsg `json:"queued,omitempty"`
+
+	LastErrors  map[string]string `json:"last_errors"`
+	ErrorStreak map[string]int    `json:"error_streak"` // сколько проверок подряд падает с ошибкой
 }
 
 type Store struct {
