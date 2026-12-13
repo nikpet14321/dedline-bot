@@ -1,0 +1,165 @@
+// Package storage хранит состояние бота в JSON-файле: что уже видели и какие напоминания отправили.
+package storage
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Deadline — дедлайн из календаря СДО.
+type Deadline struct {
+	ID     int64           `json:"id"`
+	Name   string          `json:"name"`   // название задания/теста
+	Kind   string          `json:"kind"`   // due (срок сдачи) или close (закрытие теста)
+	Course string          `json:"course"` // короткое название дисциплины
+	URL    string          `json:"url"`
+	Time   int64           `json:"time"` // unix-время дедлайна
+	Sent   map[string]bool `json:"sent"` // какие напоминания уже отправлены: "7d", "3d", ...
+}
+
+// Activity — элемент курса (файл, задание, тест, форум...).
+type Activity struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Section string `json:"section"`
+	URL     string `json:"url"`
+}
+
+type Course struct {
+	ID         int64               `json:"id"`
+	Name       string              `json:"name"`
+	URL        string              `json:"url"`
+	Activities map[string]Activity `json:"activities"`
+}
+
+// Lesson — пара из iCal-расписания (одна запись может повторяться по RRULE).
+type Lesson struct {
+	UID      string   `json:"uid"`
+	Category string   `json:"category,omitempty"` // ЛК, ПР, СР, ЛАБ, ЗАЧ, Э...
+	Summary  string   `json:"summary"`
+	Location string   `json:"location"`
+	Teacher  string   `json:"teacher"`
+	Start    string   `json:"start"` // локальное время "20060102T150405"
+	End      string   `json:"end"`
+	AllDay   bool     `json:"all_day,omitempty"`
+	RRule    string   `json:"rrule,omitempty"`
+	ExDates  []string `json:"exdates,omitempty"`
+}
+
+// WeekMark — служебная отметка расписания: «12 неделя», «Сессия». Даты "20060102", End не включается.
+type WeekMark struct {
+	Title string `json:"title"`
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+type State struct {
+	MoodleSession string `json:"moodle_session"`
+	SessionDead   bool   `json:"session_dead"` // о протухшей сессии уже предупредили
+
+	// Cookie KEYCLOAK_IDENTITY сессии SSO МИРЭА: по ней бот сам перезаходит в СДО.
+	SSOIdentity  string    `json:"sso_identity,omitempty"`
+	SSODead      bool      `json:"sso_dead,omitempty"`   // о протухшей SSO уже предупредили
+	SSOWarned    bool      `json:"sso_warned,omitempty"` // предупредили, что SSO скоро закончится
+	LastSSOCheck time.Time `json:"last_sso_check,omitempty"`
+	LastRelogin  time.Time `json:"last_relogin,omitempty"` // когда бот последний раз сам зашёл в СДО через SSO
+
+	DeadlinesInit bool                 `json:"deadlines_init"`
+	Deadlines     map[string]*Deadline `json:"deadlines"`
+
+	CoursesInit bool               `json:"courses_init"`
+	Courses     map[string]*Course `json:"courses"`
+
+	ScheduleGroupID   int               `json:"schedule_group_id"`
+	ScheduleGroupName string            `json:"schedule_group_name"`
+	ScheduleInit      bool              `json:"schedule_init"`
+	Lessons           map[string]Lesson `json:"lessons"`
+	ScheduleWeeks     []WeekMark        `json:"schedule_weeks"`
+
+	LastDeadlineCheck time.Time         `json:"last_deadline_check"`
+	LastCoursesCheck  time.Time         `json:"last_courses_check"`
+	LastScheduleCheck time.Time         `json:"last_schedule_check"`
+	LastErrors        map[string]string `json:"last_errors"`
+	ErrorStreak       map[string]int    `json:"error_streak"` // сколько проверок подряд падает с ошибкой
+}
+
+type Store struct {
+	mu   sync.Mutex
+	path string
+	s    *State
+}
+
+func Open(path string) (*Store, error) {
+	st := &Store{path: path, s: &State{}}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, st.s); err != nil {
+			return nil, err
+		}
+	}
+	st.s.init()
+	return st, nil
+}
+
+func (s *State) init() {
+	if s.Deadlines == nil {
+		s.Deadlines = map[string]*Deadline{}
+	}
+	if s.Courses == nil {
+		s.Courses = map[string]*Course{}
+	}
+	if s.Lessons == nil {
+		s.Lessons = map[string]Lesson{}
+	}
+	if s.LastErrors == nil {
+		s.LastErrors = map[string]string{}
+	}
+	if s.ErrorStreak == nil {
+		s.ErrorStreak = map[string]int{}
+	}
+	for _, d := range s.Deadlines {
+		if d.Sent == nil {
+			d.Sent = map[string]bool{}
+		}
+	}
+}
+
+// View даёт прочитать состояние под блокировкой (ничего не сохраняет).
+func (st *Store) View(fn func(s *State)) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	fn(st.s)
+}
+
+// Update меняет состояние под блокировкой и сохраняет его на диск.
+func (st *Store) Update(fn func(s *State)) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	fn(st.s)
+	st.s.init()
+	return st.save()
+}
+
+func (st *Store) save() error {
+	data, err := json.MarshalIndent(st.s, "", "  ")
+	if err != nil {
+		return err
+	}
+	if dir := filepath.Dir(st.path); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	tmp := st.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, st.path)
+}

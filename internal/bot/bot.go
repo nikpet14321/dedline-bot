@@ -1,0 +1,522 @@
+// Package bot — Telegram-бот: команды, рассылка и периодические проверки СДО и расписания.
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+
+	"dedline-bot/internal/config"
+	"dedline-bot/internal/schedule"
+	"dedline-bot/internal/sdo"
+	"dedline-bot/internal/storage"
+)
+
+const cookieHelp = `Как обновить сессию:
+1. Открой https://online-edu.mirea.ru в браузере и войди (через SSO и 2FA).
+2. Нажми F12 → вкладка «Console» (Консоль), вставь и нажми Enter:
+<code>document.cookie.match(/MoodleSession=([^;]+)/)[1]</code>
+3. Скопируй получившуюся строку и пришли мне в личку:
+<code>/cookie строка</code>
+
+Не нажимай «Выход» в СДО в этом браузере — это завершит и мою сессию.
+
+Чтобы не делать это вручную, подключи автоперезаход: /sso`
+
+const ssoHelp = `<b>Автоперезаход в СДО через SSO</b>
+С cookie SSO я сам захожу в СДО заново, когда её сессия истекает, — без пароля и 2FA.
+
+1. Открой окно инкогнито (Cmd+Shift+N) и войди в https://online-edu.mirea.ru. На странице входа МИРЭА поставь галочку <b>«Запомнить меня»</b> — так сессия SSO живёт дольше.
+2. В этой же вкладке открой https://sso.mirea.ru/realms/mirea/account (страница может написать об ошибке — это нормально).
+3. Нажми F12 → вкладка «Application» (Приложение) → слева Cookies → https://sso.mirea.ru.
+4. Найди строку <code>KEYCLOAK_IDENTITY</code>, скопируй её значение (Value) и пришли мне в личку:
+<code>/sso значение</code>
+5. Закрой окно инкогнито, <b>не нажимая «Выход»</b>.
+
+⚠️ Эта cookie открывает вход во все сервисы МИРЭА через SSO, пока сессия жива. Никому её не показывай.`
+
+type Bot struct {
+	cfg      *config.Config
+	api      *tgbotapi.BotAPI
+	store    *storage.Store
+	sdo      *sdo.Client
+	sched    *schedule.Client
+	checkNow chan struct{}
+
+	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
+	lastRelogin time.Time
+
+	out func(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) // только для тестов: перехват отправки
+}
+
+func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
+	api, err := tgbotapi.NewBotAPI(cfg.TelegramToken)
+	if err != nil {
+		return nil, fmt.Errorf("Telegram: %w", err)
+	}
+	client, err := sdo.New(cfg.SDOURL)
+	if err != nil {
+		return nil, err
+	}
+
+	// Cookie из state.json приоритетнее .env: её могли обновить командой /cookie.
+	var session string
+	store.View(func(s *storage.State) { session = s.MoodleSession })
+	if session == "" {
+		session = cfg.MoodleSession
+	}
+	if session != "" {
+		client.SetSession(session)
+	}
+	if err := client.SetSSOURL(cfg.SSOURL); err != nil {
+		return nil, fmt.Errorf("SSO_URL: %w", err)
+	}
+	var ssoID string
+	store.View(func(s *storage.State) { ssoID = s.SSOIdentity })
+	if ssoID != "" {
+		client.SetSSO(ssoID)
+	}
+
+	return &Bot{
+		cfg:      cfg,
+		api:      api,
+		store:    store,
+		sdo:      client,
+		sched:    schedule.New(cfg.ScheduleURL, cfg.Location),
+		checkNow: make(chan struct{}, 1),
+	}, nil
+}
+
+func (b *Bot) Run(ctx context.Context) {
+	log.Printf("бот @%s запущен", b.api.Self.UserName)
+	if b.cfg.AdminID == 0 {
+		log.Printf("ВНИМАНИЕ: ADMIN_ID не задан — напиши боту /myid и впиши число в .env")
+	}
+	if b.cfg.GroupChatID == 0 {
+		log.Printf("ВНИМАНИЕ: GROUP_CHAT_ID не задан — добавь бота в чат группы, напиши там /chatid и впиши число в .env")
+	}
+	b.setCommands()
+
+	go b.checksLoop(ctx)
+
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 60
+	updates := b.api.GetUpdatesChan(u)
+	for {
+		select {
+		case <-ctx.Done():
+			b.api.StopReceivingUpdates()
+			return
+		case upd := <-updates:
+			switch {
+			case upd.Message != nil:
+				b.handleMessage(ctx, upd.Message)
+			case upd.CallbackQuery != nil:
+				b.handleCallback(ctx, upd.CallbackQuery)
+			}
+		}
+	}
+}
+
+func (b *Bot) setCommands() {
+	cmds := tgbotapi.NewSetMyCommands(
+		tgbotapi.BotCommand{Command: "deadlines", Description: "Ближайшие дедлайны из СДО"},
+		tgbotapi.BotCommand{Command: "today", Description: "Пары сегодня"},
+		tgbotapi.BotCommand{Command: "tomorrow", Description: "Пары завтра"},
+		tgbotapi.BotCommand{Command: "week", Description: "Расписание на неделю"},
+		tgbotapi.BotCommand{Command: "nextweek", Description: "Расписание на следующую неделю"},
+		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
+	)
+	if _, err := b.api.Request(cmds); err != nil {
+		log.Printf("не удалось задать меню команд: %v", err)
+	}
+}
+
+// checksLoop — все проверки идут по очереди в одной горутине.
+// Интервалы не ровные: каждый раз берётся случайное значение в пределах ±Jitter,
+// чтобы запросы к сайтам не шли строго по часам.
+func (b *Bot) checksLoop(ctx context.Context) {
+	runAll := func() {
+		b.checkDeadlines(ctx)
+		b.checkSchedule(ctx)
+		b.checkCourses(ctx)
+		b.checkSSO(ctx)
+	}
+	runAll()
+
+	dl := time.NewTimer(b.jitter(b.cfg.DeadlineInterval))
+	cr := time.NewTimer(b.jitter(b.cfg.CoursesInterval))
+	sc := time.NewTimer(b.jitter(b.cfg.ScheduleInterval))
+	ss := time.NewTimer(b.jitter(b.cfg.SSOInterval))
+	defer dl.Stop()
+	defer cr.Stop()
+	defer sc.Stop()
+	defer ss.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-dl.C:
+			b.checkDeadlines(ctx)
+			dl.Reset(b.jitter(b.cfg.DeadlineInterval))
+		case <-cr.C:
+			b.checkCourses(ctx)
+			cr.Reset(b.jitter(b.cfg.CoursesInterval))
+		case <-sc.C:
+			b.checkSchedule(ctx)
+			sc.Reset(b.jitter(b.cfg.ScheduleInterval))
+		case <-ss.C:
+			b.checkSSO(ctx)
+			ss.Reset(b.jitter(b.cfg.SSOInterval))
+		case <-b.checkNow:
+			runAll()
+		}
+	}
+}
+
+// jitter возвращает d плюс-минус случайную долю cfg.Jitter (0.3 → от 0.7·d до 1.3·d).
+func (b *Bot) jitter(d time.Duration) time.Duration {
+	return jitterDur(d, b.cfg.Jitter)
+}
+
+func jitterDur(d time.Duration, frac float64) time.Duration {
+	if frac <= 0 || d <= 0 {
+		return d
+	}
+	if frac > 0.9 {
+		frac = 0.9
+	}
+	k := 1 + frac*(2*rand.Float64()-1)
+	return time.Duration(float64(d) * k)
+}
+
+func (b *Bot) triggerCheck() {
+	select {
+	case b.checkNow <- struct{}{}:
+	default:
+	}
+}
+
+// ---------- отправка ----------
+
+func (b *Bot) send(ctx context.Context, chatID int64, text string) {
+	b.sendKB(ctx, chatID, text, nil)
+}
+
+// sendKB отправляет сообщение с инлайн-кнопками (кнопки — под последней частью длинного текста).
+func (b *Bot) sendKB(ctx context.Context, chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if chatID == 0 {
+		return
+	}
+	if b.out != nil {
+		b.out(chatID, text, kb)
+		return
+	}
+	parts := splitMessage(text, 4000)
+	for i, part := range parts {
+		msg := tgbotapi.NewMessage(chatID, part)
+		msg.ParseMode = tgbotapi.ModeHTML
+		msg.DisableWebPagePreview = true
+		if i == len(parts)-1 && kb != nil {
+			msg.ReplyMarkup = *kb
+		}
+		for attempt := 0; attempt < 3; attempt++ {
+			_, err := b.api.Send(msg)
+			if err == nil {
+				break
+			}
+			var tgErr *tgbotapi.Error
+			if errors.As(err, &tgErr) && tgErr.RetryAfter > 0 {
+				time.Sleep(time.Duration(tgErr.RetryAfter) * time.Second)
+				continue
+			}
+			log.Printf("не удалось отправить сообщение в %d: %v", chatID, err)
+			break
+		}
+	}
+}
+
+func (b *Bot) sendAdmin(ctx context.Context, text string) {
+	b.sendAdminKB(ctx, text, nil)
+}
+
+func (b *Bot) sendAdminKB(ctx context.Context, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if b.cfg.AdminID == 0 {
+		log.Printf("[для админа] %s", text)
+		return
+	}
+	b.sendKB(ctx, b.cfg.AdminID, text, kb)
+}
+
+// sendGroup пишет в общий чат. Пока чат не настроен — пишет админу, чтобы ничего не терялось.
+func (b *Bot) sendGroup(ctx context.Context, text string) {
+	b.sendGroupKB(ctx, text, nil)
+}
+
+func (b *Bot) sendGroupKB(ctx context.Context, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if b.cfg.GroupChatID == 0 {
+		b.sendAdminKB(ctx, "(GROUP_CHAT_ID не задан, это сообщение ушло бы в чат группы)\n\n"+text, kb)
+		return
+	}
+	b.sendKB(ctx, b.cfg.GroupChatID, text, kb)
+}
+
+func (b *Bot) reply(m *tgbotapi.Message, text string) {
+	b.replyKB(m, text, nil)
+}
+
+// replyKB отвечает на команду; в группе — ответом на сообщение с командой.
+func (b *Bot) replyKB(m *tgbotapi.Message, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	parts := splitMessage(text, 4000)
+	for i, part := range parts {
+		msg := tgbotapi.NewMessage(m.Chat.ID, part)
+		msg.ParseMode = tgbotapi.ModeHTML
+		msg.DisableWebPagePreview = true
+		if !m.Chat.IsPrivate() {
+			msg.ReplyToMessageID = m.MessageID
+		}
+		if i == len(parts)-1 && kb != nil {
+			msg.ReplyMarkup = *kb
+		}
+		if _, err := b.api.Send(msg); err != nil {
+			log.Printf("ответ в %d: %v", m.Chat.ID, err)
+			return
+		}
+	}
+}
+
+func (b *Bot) replyScreen(m *tgbotapi.Message, sc screen) {
+	b.replyKB(m, sc.text, sc.kb)
+}
+
+// ---------- команды ----------
+
+func (b *Bot) isAdmin(m *tgbotapi.Message) bool {
+	return m.From != nil && b.isAdminID(m.From.ID)
+}
+
+func (b *Bot) isAdminID(id int64) bool {
+	return b.cfg.AdminID != 0 && id == b.cfg.AdminID
+}
+
+func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
+	if !m.IsCommand() {
+		return
+	}
+	switch m.Command() {
+	case "start", "help", "menu":
+		b.replyScreen(m, screen{b.helpText(b.isAdmin(m) && m.Chat.IsPrivate()), menuKeyboard(b.isAdmin(m) && m.Chat.IsPrivate())})
+	case "myid":
+		if m.From != nil {
+			b.reply(m, fmt.Sprintf("Твой Telegram ID: <code>%d</code>", m.From.ID))
+		}
+	case "chatid":
+		b.reply(m, fmt.Sprintf("ID этого чата: <code>%d</code>", m.Chat.ID))
+	case "deadlines", "dl":
+		b.replyScreen(m, b.deadlinesScreen())
+	case "today":
+		b.replyScreen(m, b.dayScreen(time.Now().In(b.cfg.Location)))
+	case "tomorrow":
+		b.replyScreen(m, b.dayScreen(time.Now().In(b.cfg.Location).AddDate(0, 0, 1)))
+	case "week":
+		shift := 0
+		if strings.Contains(strings.ToLower(m.CommandArguments()), "след") || strings.Contains(m.CommandArguments(), "next") {
+			shift = 1
+		}
+		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(shift)))
+	case "nextweek":
+		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(1)))
+
+	case "cookie":
+		b.cmdCookie(ctx, m)
+	case "sso":
+		b.cmdSSO(ctx, m)
+	case "status":
+		if b.isAdmin(m) {
+			b.replyScreen(m, b.statusScreen())
+		}
+	case "check":
+		if b.isAdmin(m) {
+			b.triggerCheck()
+			b.reply(m, "🔄 Запустил проверку СДО и расписания.")
+		}
+	}
+}
+
+func (b *Bot) helpText(admin bool) string {
+	t := `🤖 Бот дедлайнов РТУ МИРЭА
+
+/deadlines — ближайшие дедлайны из СДО
+/today — пары сегодня
+/tomorrow — пары завтра
+/week — расписание на неделю
+/nextweek — на следующую неделю
+/chatid — ID этого чата
+/myid — твой Telegram ID
+
+В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час.
+
+Или просто жми кнопки 👇`
+	if admin {
+		t += `
+
+<b>Команды владельца</b> (только в личке):
+/cookie &lt;значение&gt; — обновить сессию СДО
+/sso &lt;значение&gt; — подключить автоперезаход в СДО через SSO
+/status — состояние бота
+/check — проверить всё прямо сейчас`
+	}
+	return t
+}
+
+func (b *Bot) cmdCookie(ctx context.Context, m *tgbotapi.Message) {
+	if !b.isAdmin(m) {
+		return
+	}
+	// Сообщение с cookie сразу удаляем, чтобы оно не висело в переписке.
+	if _, err := b.api.Request(tgbotapi.NewDeleteMessage(m.Chat.ID, m.MessageID)); err != nil {
+		log.Printf("не удалось удалить сообщение с cookie: %v", err)
+	}
+	if !m.Chat.IsPrivate() {
+		b.send(ctx, b.cfg.AdminID, "⚠️ Cookie нельзя присылать в общий чат! Я попытался удалить сообщение. Выйди из СДО, войди заново и пришли новую cookie сюда, в личку.")
+		return
+	}
+	value := strings.TrimSpace(m.CommandArguments())
+	value = strings.TrimPrefix(value, "MoodleSession=")
+	value = strings.Trim(value, `"' ;`)
+	if value == "" {
+		b.reply(m, cookieHelp)
+		return
+	}
+
+	old := b.sdo.Session()
+	b.sdo.SetSession(value)
+	checkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if err := b.sdo.Check(checkCtx); err != nil {
+		if old != "" {
+			b.sdo.SetSession(old)
+		}
+		if errors.Is(err, sdo.ErrSessionExpired) {
+			b.reply(m, "❌ С этой cookie СДО не пускает. Проверь, что скопировал значение целиком и что в браузере ты вошёл в СДО.")
+		} else {
+			b.reply(m, "❌ Не удалось проверить cookie: "+esc(err.Error()))
+		}
+		return
+	}
+	b.store.Update(func(s *storage.State) {
+		s.MoodleSession = b.sdo.Session()
+		s.SessionDead = false
+	})
+	b.reply(m, "✅ Сессия СДО работает. Сообщение с cookie удалено. Запускаю проверку.")
+	b.triggerCheck()
+}
+
+func (b *Bot) deadlinesText() string {
+	loc := b.cfg.Location
+	now := time.Now().In(loc)
+	var list []*storage.Deadline
+	var dead bool
+	var last time.Time
+	b.store.View(func(s *storage.State) {
+		dead = s.SessionDead
+		last = s.LastDeadlineCheck
+		for _, d := range s.Deadlines {
+			if d.Time > now.Unix() {
+				c := *d
+				list = append(list, &c)
+			}
+		}
+	})
+	t := deadlinesByDay(list, loc, now)
+	if dead {
+		t += "\n⚠️ Нет доступа к СДО, список может быть неполным"
+		if !last.IsZero() {
+			t += " (обновлён " + last.In(loc).Format("02.01 15:04") + ")"
+		}
+		t += "."
+	}
+	return t
+}
+
+// scheduleData копирует пары и отметки недель из состояния.
+func (b *Bot) scheduleData() (map[string]storage.Lesson, []storage.WeekMark) {
+	var lessons map[string]storage.Lesson
+	var weeks []storage.WeekMark
+	b.store.View(func(s *storage.State) {
+		lessons = make(map[string]storage.Lesson, len(s.Lessons))
+		for k, v := range s.Lessons {
+			lessons[k] = v
+		}
+		weeks = append(weeks, s.ScheduleWeeks...)
+	})
+	return lessons, weeks
+}
+
+const noSchedule = "Расписание ещё не загружено (проверь SCHEDULE_GROUP в .env)."
+
+func (b *Bot) lessonsText(day time.Time) string {
+	lessons, weeks := b.scheduleData()
+	if len(lessons) == 0 {
+		return noSchedule
+	}
+	loc := b.cfg.Location
+	return dayView(schedule.LessonsOn(lessons, day, loc), day, time.Now().In(loc), schedule.WeekTitle(weeks, day))
+}
+
+// weekText — расписание на неделю; shift=0 текущая, 1 следующая. В воскресенье «текущая» — уже следующая.
+func (b *Bot) weekText(shift int) string {
+	lessons, weeks := b.scheduleData()
+	if len(lessons) == 0 {
+		return noSchedule
+	}
+	loc := b.cfg.Location
+	now := time.Now().In(loc)
+	return weekView(lessons, weeks, b.currentWeekMonday(shift), now, loc)
+}
+
+func (b *Bot) statusText() string {
+	loc := b.cfg.Location
+	var sb strings.Builder
+	b.store.View(func(s *storage.State) {
+		ago := func(t time.Time) string {
+			if t.IsZero() {
+				return "ещё не было"
+			}
+			return t.In(loc).Format("02.01 15:04:05")
+		}
+		future := 0
+		for _, d := range s.Deadlines {
+			if d.Time > time.Now().Unix() {
+				future++
+			}
+		}
+		acts := 0
+		for _, c := range s.Courses {
+			acts += len(c.Activities)
+		}
+		sess := "✅ работает"
+		if b.sdo.Session() == "" {
+			sess = "❌ не задана (пришли /cookie)"
+		} else if s.SessionDead {
+			sess = "❌ истекла (пришли /cookie)"
+		}
+		fmt.Fprintf(&sb, "📊 <b>Состояние</b>\n\nСессия СДО: %s\n", sess)
+		fmt.Fprintf(&sb, "Автоперезаход (SSO): %s\n", b.ssoStatus(s))
+		fmt.Fprintf(&sb, "Дедлайнов впереди: %d (проверка: %s)\n", future, ago(s.LastDeadlineCheck))
+		fmt.Fprintf(&sb, "Курсов: %d, элементов: %d (проверка: %s)\n", len(s.Courses), acts, ago(s.LastCoursesCheck))
+		fmt.Fprintf(&sb, "Расписание %s: пар %d (проверка: %s)\n", esc(s.ScheduleGroupName), len(s.Lessons), ago(s.LastScheduleCheck))
+		fmt.Fprintf(&sb, "Чат группы: %d\n", b.cfg.GroupChatID)
+		for k, v := range s.LastErrors {
+			fmt.Fprintf(&sb, "\n⚠️ %s: <code>%s</code>", esc(k), esc(v))
+		}
+	})
+	return sb.String()
+}

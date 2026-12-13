@@ -1,0 +1,23 @@
+[Unit]
+Description=dedline-bot: дедлайны СДО и расписание МИРЭА в Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=dedline-bot
+Group=dedline-bot
+WorkingDirectory=/opt/dedline-bot
+ExecStart=/opt/dedline-bot/dedline-bot -env /opt/dedline-bot/.env
+Restart=always
+RestartSec=10
+
+# Ограничения: бот может писать только в свою папку
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/dedline-bot
+
+[Install]
+WantedBy=multi-user.target
