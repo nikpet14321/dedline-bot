@@ -18,6 +18,8 @@ type Deadline struct {
 	URL    string          `json:"url"`
 	Time   int64           `json:"time"` // unix-время дедлайна
 	Sent   map[string]bool `json:"sent"` // какие напоминания уже отправлены: "7d", "3d", ...
+
+	AddedBy string `json:"added_by,omitempty"` // свой дедлайн (Kind "manual"): кто добавил
 }
 
 // Activity — элемент курса (файл, задание, тест, форум...).
@@ -67,6 +69,8 @@ type WeekStats struct {
 	CourseChanges   int            `json:"course_changes"`
 	ScheduleChanges int            `json:"schedule_changes"`
 	NewGrades       int            `json:"new_grades"`
+	Downtimes       int            `json:"downtimes"`    // сколько раз бот не работал дольше 30 минут
+	DowntimeSec     int64          `json:"downtime_sec"` // сколько всего секунд
 	Notifications   int            `json:"notifications"`
 	Relogins        int            `json:"relogins"`     // сам зашёл в СДО через SSO
 	SessionLost     int            `json:"session_lost"` // сессия СДО терялась и пришлось просить cookie
@@ -130,6 +134,13 @@ type State struct {
 	LastGradesCheck time.Time                       `json:"last_grades_check,omitempty"`
 	// Уведомления СДО: id последнего увиденного (0 — ещё не смотрели).
 	NotifSeen int64 `json:"notif_seen,omitempty"`
+	// Номер последнего своего дедлайна (/add). Ключ в Deadlines — "m<номер>", ID — минус номер.
+	ManualSeq int `json:"manual_seq,omitempty"`
+
+	// Аптайм: когда бот последний раз был жив и последний перерыв в работе.
+	LastAlive    time.Time `json:"last_alive,omitempty"`
+	LastDownFrom time.Time `json:"last_down_from,omitempty"`
+	LastDownTo   time.Time `json:"last_down_to,omitempty"`
 
 	Week             WeekStats `json:"week"`
 	LastWeeklyReport time.Time `json:"last_weekly_report,omitempty"`

@@ -53,7 +53,8 @@ type Bot struct {
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
 	lastRelogin time.Time
 
-	clock func() time.Time // только для тестов: подмена текущего времени
+	clock   func() time.Time // только для тестов: подмена текущего времени
+	started time.Time        // когда запущен (для аптайма в /status)
 
 	out func(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) // только для тестов: перехват отправки
 }
@@ -105,6 +106,8 @@ func (b *Bot) Run(ctx context.Context) {
 		log.Printf("ВНИМАНИЕ: GROUP_CHAT_ID не задан — добавь бота в чат группы, напиши там /chatid и впиши число в .env")
 	}
 	b.setCommands()
+	b.started = b.now()
+	b.touchAlive(ctx) // если бот долго не работал — скажем об этом
 
 	go b.checksLoop(ctx)
 
@@ -135,6 +138,8 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "week", Description: "Расписание на неделю"},
 		tgbotapi.BotCommand{Command: "nextweek", Description: "Расписание на следующую неделю"},
 		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
+		tgbotapi.BotCommand{Command: "add", Description: "Добавить свой дедлайн"},
+		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
 	)
 	if _, err := b.api.Request(cmds); err != nil {
@@ -332,6 +337,12 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, fmt.Sprintf("ID этого чата: <code>%d</code>", m.Chat.ID))
 	case "deadlines", "dl":
 		b.replyScreen(m, b.deadlinesScreen())
+	case "add":
+		b.cmdAdd(ctx, m)
+	case "manual", "mine":
+		b.replyScreen(m, b.manualScreen())
+	case "del":
+		b.cmdDel(ctx, m)
 	case "exams", "exam", "session":
 		b.replyScreen(m, b.examsScreen())
 	case "today":
@@ -374,6 +385,8 @@ func (b *Bot) helpText(admin bool) string {
 /week — расписание на неделю
 /nextweek — на следующую неделю
 /exams — зачёты, экзамены и сколько до сессии
+/add — добавить свой дедлайн (чего нет в СДО)
+/manual — свои дедлайны
 /chatid — ID этого чата
 /myid — твой Telegram ID
 
@@ -532,6 +545,7 @@ func (b *Bot) statusText() string {
 		fmt.Fprintf(&sb, "Оценки: курсов %d (проверка: %s)\n", len(s.Grades), ago(s.LastGradesCheck))
 		fmt.Fprintf(&sb, "Расписание %s: пар %d (проверка: %s)\n", esc(s.ScheduleGroupName), len(s.Lessons), ago(s.LastScheduleCheck))
 		fmt.Fprintf(&sb, "Чат группы: %d\n", b.cfg.GroupChatID)
+		sb.WriteString(b.uptimeLines(s))
 		if bk := b.store.Backups(); len(bk) > 0 {
 			fmt.Fprintf(&sb, "Резервных копий: %d (последняя %s)\n", len(bk), backupDate(bk[len(bk)-1]))
 		}

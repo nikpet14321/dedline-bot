@@ -203,6 +203,12 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 			if _, ok := fetched[id]; ok {
 				continue
 			}
+			if od.Kind == manualKind { // своих дедлайнов в СДО и не должно быть — чистим только давно прошедшие
+				if od.Time < now.Add(-48*time.Hour).Unix() {
+					delete(s.Deadlines, id)
+				}
+				continue
+			}
 			switch {
 			case od.Time < now.Add(-48*time.Hour).Unix():
 				delete(s.Deadlines, id) // давно прошёл — чистим
@@ -228,7 +234,11 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		return
 	}
 
-	if len(added) > 0 {
+	if len(added) > compactAdded {
+		sortDeadlines(added)
+		text := fmt.Sprintf("🆕 <b>Новые задания в СДО (%d)</b>\n\n%s\n\n%s", len(added), courseSummary(added, loc), compactTail)
+		b.postGroup(ctx, text, notifyKeyboard(added, loc))
+	} else if len(added) > 0 {
 		sortDeadlines(added)
 		var sb strings.Builder
 		sb.WriteString("🆕 <b>Новое задание в СДО</b>\n\n")
@@ -241,7 +251,15 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		}
 		b.postGroup(ctx, sb.String(), notifyKeyboard(added, loc))
 	}
-	if len(moved) > 0 {
+	if len(moved) > compactMoved {
+		var ds []*storage.Deadline
+		for _, m := range moved {
+			ds = append(ds, m.d)
+		}
+		sortDeadlines(ds)
+		text := fmt.Sprintf("📅 <b>Перенесены сроки (%d)</b>\n\n%s\n\n%s", len(ds), courseSummary(ds, loc), compactTail)
+		b.postGroup(ctx, text, notifyKeyboard(ds, loc))
+	} else if len(moved) > 0 {
 		sort.Slice(moved, func(i, j int) bool { return moved[i].d.Time < moved[j].d.Time })
 		var sb strings.Builder
 		sb.WriteString("📅 <b>Перенесён срок</b>\n\n")
@@ -522,4 +540,45 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		btn("📅 Эта неделя", "w:"+monday.Format(dateKey)),
 		btn("Следующая ▶️", "w:"+monday.AddDate(0, 0, 7).Format(dateKey)),
 	)))
+}
+
+// Если изменений много, в группу уходит сводка по курсам, а подробности — в закрепе и /deadlines.
+const (
+	compactAdded = 5 // больше стольких новых заданий за раз — сводкой
+	compactMoved = 3 // больше стольких переносов за раз — сводкой
+	compactTail  = "Все сроки — в закреплённом списке и по /deadlines."
+)
+
+// courseSummary — «• Физика: 5 заданий, ближайший срок — пн 21.12 23:59» по каждому курсу.
+func courseSummary(ds []*storage.Deadline, loc *time.Location) string {
+	type group struct {
+		course string
+		n      int
+		first  int64
+	}
+	byCourse := map[string]*group{}
+	var order []*group
+	for _, d := range ds {
+		c := d.Course
+		if c == "" {
+			c = "Без курса"
+		}
+		g, ok := byCourse[c]
+		if !ok {
+			g = &group{course: c, first: d.Time}
+			byCourse[c] = g
+			order = append(order, g)
+		}
+		g.n++
+		if d.Time < g.first {
+			g.first = d.Time
+		}
+	}
+	sort.SliceStable(order, func(i, j int) bool { return order[i].first < order[j].first })
+	var lines []string
+	for _, g := range order {
+		lines = append(lines, fmt.Sprintf("• <b>%s</b>: %d %s, ближайший срок — %s", esc(g.course), g.n,
+			plural(g.n, "задание", "задания", "заданий"), shortDate(time.Unix(g.first, 0).In(loc))))
+	}
+	return strings.Join(lines, "\n")
 }

@@ -22,6 +22,7 @@ const (
 
 // housekeeping вызывается перед каждой проверкой дедлайнов (примерно раз в 10 минут).
 func (b *Bot) housekeeping(ctx context.Context) {
+	b.touchAlive(ctx)
 	b.flushQueued(ctx)
 	b.maybeBackup(ctx)
 	b.maybeWeeklyReport(ctx)
@@ -128,6 +129,10 @@ func (b *Bot) weeklyReportText(w storage.WeekStats, now time.Time) string {
 		fmt.Fprintf(&sb, "• неудачных проверок: %s\n", strings.Join(failed, ", "))
 	} else {
 		sb.WriteString("• неудачных проверок не было\n")
+	}
+	if w.Downtimes > 0 {
+		fmt.Fprintf(&sb, "• ⚠️ перерывов в работе: %d, всего ≈ %s (последний: %s)\n", w.Downtimes,
+			humanLeft(time.Duration(w.DowntimeSec)*time.Second), b.lastDownText())
 	}
 	fmt.Fprintf(&sb, "• сам перезаходил в СДО через SSO: %d %s\n", w.Relogins, plural(w.Relogins, "раз", "раза", "раз"))
 	if w.SessionLost > 0 {

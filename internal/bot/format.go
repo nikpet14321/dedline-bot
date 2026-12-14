@@ -25,6 +25,8 @@ func kindText(kind string) string {
 		return "тест закрывается"
 	case "cutoff":
 		return "последний срок"
+	case manualKind:
+		return "✍️ своё"
 	}
 	return "срок сдачи"
 }
@@ -101,8 +103,11 @@ func deadlinesByDay(ds []*storage.Deadline, loc *time.Location, now time.Time) s
 			name = fmt.Sprintf(`<a href="%s">%s</a>`, esc(d.URL), name)
 		}
 		fmt.Fprintf(&b, "%s — <b>%s</b>: %s", t.Format("15:04"), esc(d.Course), name)
-		if d.Kind == "close" {
+		switch d.Kind {
+		case "close":
 			b.WriteString(" (тест закрывается)")
+		case manualKind:
+			b.WriteString(" ✍️")
 		}
 		b.WriteString("\n")
 	}

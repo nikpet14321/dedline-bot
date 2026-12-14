@@ -131,3 +131,38 @@ func TestWeeklyReport(t *testing.T) {
 		t.Fatal("второй отчёт за ту же неделю")
 	}
 }
+
+func TestDowntime(t *testing.T) {
+	f := &fakeSDO{alive: true, events: map[int64]int64{}}
+	b, out := newTestBot(t, f)
+	loc := b.cfg.Location
+	ctx := context.Background()
+	clock := time.Date(2026, 12, 14, 10, 0, 0, 0, loc)
+	b.clock = func() time.Time { return clock }
+
+	b.touchAlive(ctx) // первый запуск — сообщать нечего
+	clock = clock.Add(12 * time.Minute)
+	b.touchAlive(ctx) // обычный интервал проверок
+	if got := take(out); len(got) != 0 {
+		t.Fatalf("без перерыва писать нечего: %+v", got)
+	}
+
+	clock = time.Date(2026, 12, 15, 9, 40, 0, 0, loc) // ноутбук спал ночь
+	b.touchAlive(ctx)
+	got := take(out)
+	if len(got) != 1 || got[0].chat != adminID || !strings.Contains(got[0].text, "с 14.12 10:12 до 15.12 09:40") {
+		t.Fatalf("сообщение о перерыве: %+v", got)
+	}
+	b.started = time.Date(2026, 12, 15, 9, 40, 0, 0, loc)
+	clock = clock.Add(2 * time.Hour)
+	var st string
+	b.store.View(func(s *storage.State) { st = b.uptimeLines(s) })
+	if !strings.Contains(st, "без перезапуска: 2 ч (с 15.12 09:40)") || !strings.Contains(st, "Последний перерыв: с 14.12 10:12 до 15.12 09:40 (≈ 23 ч 28 мин)") {
+		t.Fatalf("статус:\n%s", st)
+	}
+	var w storage.WeekStats
+	b.store.View(func(s *storage.State) { w = s.Week })
+	if w.Downtimes != 1 || w.DowntimeSec != int64((23*time.Hour+28*time.Minute).Seconds()) {
+		t.Fatalf("счётчики: %+v", w)
+	}
+}

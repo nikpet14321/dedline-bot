@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -279,6 +280,18 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		sc = b.deadlinesScreen()
 	case data == "ex":
 		sc = b.examsScreen()
+	case strings.HasPrefix(data, "rm:"):
+		n, err := strconv.Atoi(strings.TrimPrefix(data, "rm:"))
+		if err != nil {
+			return
+		}
+		line, err := b.removeManual(ctx, n, cq.From, cq.Message.Chat.ID != b.cfg.GroupChatID)
+		if err != nil {
+			answer = cut(err.Error(), 190)
+			return
+		}
+		answer = "🗑 Удалено"
+		sc = screen{"🗑 <b>Дедлайн удалён</b>\n\n" + line, keyboard(row(btn("📋 Все дедлайны", "dl")))}
 	case data == "menu":
 		sc = b.menuScreen(cq.From.ID, private)
 	case data == "st" || data == "chk":

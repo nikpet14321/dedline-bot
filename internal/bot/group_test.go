@@ -58,7 +58,12 @@ func TestQuietHours(t *testing.T) {
 	f.events[3] = time.Date(2026, 12, 20, 23, 59, 0, 0, loc).Unix()
 	f.mu.Unlock()
 	b.checkDeadlines(ctx)
-	night := take(out)
+	var night []sent
+	for _, m := range take(out) {
+		if m.chat == groupID { // владельцу при скачке часов приходит «я снова на связи» — тут не важно
+			night = append(night, m)
+		}
+	}
 	if len(night) != 1 || !strings.Contains(night[0].text, "Остался 1 час") || strings.Contains(night[0].text, "Остался 1 день") {
 		t.Fatalf("ночью должно прийти только срочное напоминание: %+v", night)
 	}

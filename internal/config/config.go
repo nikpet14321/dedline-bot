@@ -13,8 +13,9 @@ import (
 
 type Config struct {
 	TelegramToken string
-	GroupChatID   int64 // общий чат группы (дедлайны, напоминания)
-	AdminID       int64 // твой Telegram ID (изменения, ошибки, команды управления)
+	GroupChatID   int64   // общий чат группы (дедлайны, напоминания)
+	AdminID       int64   // твой Telegram ID (изменения, ошибки, команды управления)
+	Editors       []int64 // кто ещё может добавлять свои дедлайны (/add)
 
 	SDOURL        string // https://online-edu.mirea.ru
 	MoodleSession string // начальное значение cookie MoodleSession (можно прислать позже командой /cookie)
@@ -89,6 +90,13 @@ func Load(envFile string) (*Config, error) {
 		return nil, fmt.Errorf("JITTER: разброс должен быть от 0 до 90 (процентов), получено %d", jitter)
 	}
 	c.Jitter = float64(jitter) / 100
+	for _, part := range strings.FieldsFunc(os.Getenv("EDITORS"), func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("EDITORS: ожидаются Telegram ID через запятую, непонятно %q", part)
+		}
+		c.Editors = append(c.Editors, id)
+	}
 	if c.QuietFrom, c.QuietTo, err = ParseQuietHours(get("QUIET_HOURS", "23-8")); err != nil {
 		return nil, fmt.Errorf("QUIET_HOURS: %w", err)
 	}
