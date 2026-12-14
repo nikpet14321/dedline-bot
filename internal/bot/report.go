@@ -88,6 +88,7 @@ func (b *Bot) weeklyReportText(w storage.WeekStats, now time.Time) string {
 	fmt.Fprintf(&sb, "• новых заданий: %d, переносов срока: %d, пропало из календаря: %d\n", w.NewDeadlines, w.Moved, w.Removed)
 	fmt.Fprintf(&sb, "• напоминаний в группу: %d\n", w.Reminders)
 	fmt.Fprintf(&sb, "• изменений в курсах: %d\n", w.CourseChanges)
+	fmt.Fprintf(&sb, "• новых оценок: %d, уведомлений СДО: %d\n", w.NewGrades, w.Notifications)
 	fmt.Fprintf(&sb, "\n<b>Расписание</b>: изменений %d\n", w.ScheduleChanges)
 
 	sb.WriteString("\n<b>Работа бота</b>\n")

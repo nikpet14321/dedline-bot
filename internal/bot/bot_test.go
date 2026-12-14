@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,9 @@ type fakeSDO struct {
 
 	ssoAlive bool // жива ли сессия SSO (cookie KEYCLOAK_IDENTITY=good)
 	relogins int  // сколько раз бот зашёл в СДО через SSO
+
+	notifs []string          // JSON уведомлений (новые первыми)
+	grades map[string]string // id курса → HTML «Отчёта по пользователю»
 }
 
 func (f *fakeSDO) handler() http.Handler {
@@ -43,7 +47,12 @@ func (f *fakeSDO) handler() http.Handler {
 			http.Redirect(w, r, "/login/index.php", http.StatusSeeOther)
 			return
 		}
-		io.WriteString(w, `<script>M.cfg={"sesskey":"K"};</script>`)
+		io.WriteString(w, `<script>M.cfg={"sesskey":"K","userId":77};</script>`)
+	})
+	mux.HandleFunc("/grade/report/user/index.php", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		io.WriteString(w, f.grades[r.URL.Query().Get("id")])
 	})
 	mux.HandleFunc("/login/index.php", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "login")
@@ -81,6 +90,14 @@ func (f *fakeSDO) handler() http.Handler {
 		defer f.mu.Unlock()
 		if !f.alive {
 			io.WriteString(w, `[{"error":true,"exception":{"errorcode":"servicerequireslogin","message":"x"}}]`)
+			return
+		}
+		var req []struct {
+			MethodName string `json:"methodname"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		if len(req) > 0 && req[0].MethodName == "message_popup_get_popup_notifications" {
+			io.WriteString(w, `[{"error":false,"data":{"notifications":[`+strings.Join(f.notifs, ",")+`],"unreadcount":0}}]`)
 			return
 		}
 		var evs []string

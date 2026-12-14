@@ -30,6 +30,7 @@ type Config struct {
 	CoursesInterval  time.Duration
 	ScheduleInterval time.Duration
 	SSOInterval      time.Duration // как часто проверять сессию SSO
+	GradesInterval   time.Duration // как часто проверять оценки
 	MonthsAhead      int           // на сколько месяцев вперёд смотреть календарь СДО
 	Jitter           float64       // случайный разброс интервалов: 0.3 = ±30%
 
@@ -75,6 +76,9 @@ func Load(envFile string) (*Config, error) {
 		return nil, err
 	}
 	if c.SSOInterval, err = getDur("SSO_INTERVAL", 30*time.Minute); err != nil {
+		return nil, err
+	}
+	if c.GradesInterval, err = getDur("GRADES_INTERVAL", time.Hour); err != nil {
 		return nil, err
 	}
 	jitter, err := getInt("JITTER", 30, "%")

@@ -66,10 +66,21 @@ type WeekStats struct {
 	Reminders       int            `json:"reminders"`
 	CourseChanges   int            `json:"course_changes"`
 	ScheduleChanges int            `json:"schedule_changes"`
+	NewGrades       int            `json:"new_grades"`
+	Notifications   int            `json:"notifications"`
 	Relogins        int            `json:"relogins"`     // сам зашёл в СДО через SSO
 	SessionLost     int            `json:"session_lost"` // сессия СДО терялась и пришлось просить cookie
 	Checks          map[string]int `json:"checks"`       // успешные проверки по видам
 	Errors          map[string]int `json:"errors"`       // неудачные проверки по видам
+}
+
+// GradeItem — строка «Отчёта по пользователю» в курсе.
+type GradeItem struct {
+	Name  string `json:"name"`
+	Grade string `json:"grade"`
+	Range string `json:"range,omitempty"`
+	URL   string `json:"url,omitempty"`
+	Total bool   `json:"total,omitempty"`
 }
 
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
@@ -114,6 +125,12 @@ type State struct {
 	// Сообщения в группу, отложенные на время тихих часов.
 	Queued []QueuedMsg `json:"queued,omitempty"`
 
+	// Оценки: id курса → id элемента → строка отчёта. Курс, которого нет в карте, ещё не видели.
+	Grades          map[string]map[string]GradeItem `json:"grades,omitempty"`
+	LastGradesCheck time.Time                       `json:"last_grades_check,omitempty"`
+	// Уведомления СДО: id последнего увиденного (0 — ещё не смотрели).
+	NotifSeen int64 `json:"notif_seen,omitempty"`
+
 	Week             WeekStats `json:"week"`
 	LastWeeklyReport time.Time `json:"last_weekly_report,omitempty"`
 
@@ -157,6 +174,9 @@ func (s *State) init() {
 	}
 	if s.ErrorStreak == nil {
 		s.ErrorStreak = map[string]int{}
+	}
+	if s.Grades == nil {
+		s.Grades = map[string]map[string]GradeItem{}
 	}
 	if s.Week.Checks == nil {
 		s.Week.Checks = map[string]int{}

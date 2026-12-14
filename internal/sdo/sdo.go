@@ -36,6 +36,7 @@ type Client struct {
 	http    *http.Client
 	jar     *cookiejar.Jar
 	sesskey string
+	userID  int64           // id пользователя в СДО (из M.cfg на странице)
 	ssoBase *url.URL        // realm SSO (Keycloak), через который СДО пускает пользователя
 	retry   []time.Duration // паузы перед повторами при сетевых сбоях
 }
@@ -158,7 +159,10 @@ func isLoginPage(resp *http.Response) bool {
 	return strings.Contains(p, "/login/") || strings.Contains(resp.Request.URL.Host, "sso.")
 }
 
-var sesskeyRe = regexp.MustCompile(`"sesskey":"([^"]+)"`)
+var (
+	sesskeyRe = regexp.MustCompile(`"sesskey":"([^"]+)"`)
+	userIDRe  = regexp.MustCompile(`"userId":(\d+)`)
+)
 
 // getPage загружает страницу СДО и проверяет, что мы залогинены.
 func (c *Client) getPage(ctx context.Context, path string) ([]byte, error) {
@@ -179,6 +183,9 @@ func (c *Client) getPage(ctx context.Context, path string) ([]byte, error) {
 	if m := sesskeyRe.FindSubmatch(body); m != nil {
 		c.mu.Lock()
 		c.sesskey = string(m[1])
+		if u := userIDRe.FindSubmatch(body); u != nil {
+			fmt.Sscan(string(u[1]), &c.userID)
+		}
 		c.mu.Unlock()
 	}
 	return body, nil

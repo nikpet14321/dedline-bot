@@ -148,8 +148,10 @@ func (b *Bot) setCommands() {
 func (b *Bot) checksLoop(ctx context.Context) {
 	runAll := func() {
 		b.checkDeadlines(ctx)
+		b.checkNotifications(ctx)
 		b.checkSchedule(ctx)
 		b.checkCourses(ctx)
+		b.checkGrades(ctx)
 		b.checkSSO(ctx)
 	}
 	runAll()
@@ -158,6 +160,8 @@ func (b *Bot) checksLoop(ctx context.Context) {
 	cr := time.NewTimer(b.jitter(b.cfg.CoursesInterval))
 	sc := time.NewTimer(b.jitter(b.cfg.ScheduleInterval))
 	ss := time.NewTimer(b.jitter(b.cfg.SSOInterval))
+	gr := time.NewTimer(b.jitter(b.cfg.GradesInterval))
+	defer gr.Stop()
 	defer dl.Stop()
 	defer cr.Stop()
 	defer sc.Stop()
@@ -168,6 +172,7 @@ func (b *Bot) checksLoop(ctx context.Context) {
 			return
 		case <-dl.C:
 			b.checkDeadlines(ctx)
+			b.checkNotifications(ctx)
 			dl.Reset(b.jitter(b.cfg.DeadlineInterval))
 		case <-cr.C:
 			b.checkCourses(ctx)
@@ -175,6 +180,9 @@ func (b *Bot) checksLoop(ctx context.Context) {
 		case <-sc.C:
 			b.checkSchedule(ctx)
 			sc.Reset(b.jitter(b.cfg.ScheduleInterval))
+		case <-gr.C:
+			b.checkGrades(ctx)
+			gr.Reset(b.jitter(b.cfg.GradesInterval))
 		case <-ss.C:
 			b.checkSSO(ctx)
 			ss.Reset(b.jitter(b.cfg.SSOInterval))
@@ -521,6 +529,7 @@ func (b *Bot) statusText() string {
 		fmt.Fprintf(&sb, "Автоперезаход (SSO): %s\n", b.ssoStatus(s))
 		fmt.Fprintf(&sb, "Дедлайнов впереди: %d (проверка: %s)\n", future, ago(s.LastDeadlineCheck))
 		fmt.Fprintf(&sb, "Курсов: %d, элементов: %d (проверка: %s)\n", len(s.Courses), acts, ago(s.LastCoursesCheck))
+		fmt.Fprintf(&sb, "Оценки: курсов %d (проверка: %s)\n", len(s.Grades), ago(s.LastGradesCheck))
 		fmt.Fprintf(&sb, "Расписание %s: пар %d (проверка: %s)\n", esc(s.ScheduleGroupName), len(s.Lessons), ago(s.LastScheduleCheck))
 		fmt.Fprintf(&sb, "Чат группы: %d\n", b.cfg.GroupChatID)
 		if bk := b.store.Backups(); len(bk) > 0 {
