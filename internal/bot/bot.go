@@ -3,6 +3,8 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -69,11 +71,9 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 		return nil, err
 	}
 
-	// Cookie из state.json приоритетнее .env: её могли обновить командой /cookie.
-	var session string
-	store.View(func(s *storage.State) { session = s.MoodleSession })
-	if session == "" {
-		session = cfg.MoodleSession
+	session, fromEnv := pickSession(store, cfg.MoodleSession)
+	if fromEnv {
+		log.Printf("в .env новая cookie MoodleSession — беру её вместо сохранённой в %s", cfg.StateFile)
 	}
 	if session != "" {
 		client.SetSession(session)
@@ -471,7 +471,7 @@ func (b *Bot) deadlinesText() string {
 		if !last.IsZero() {
 			t += " (обновлён " + last.In(loc).Format("02.01 15:04") + ")"
 		}
-		t += "."
+		t += ". Владельцу бота нужно обновить сессию: /cookie или /sso в личке."
 	}
 	return t
 }
@@ -554,4 +554,43 @@ func (b *Bot) statusText() string {
 		}
 	})
 	return sb.String()
+}
+
+func normSession(v string) string {
+	return strings.Trim(strings.TrimPrefix(strings.TrimSpace(v), "MoodleSession="), `"' ;`)
+}
+
+func sessionHash(v string) string {
+	h := sha256.Sum256([]byte(normSession(v)))
+	return hex.EncodeToString(h[:])
+}
+
+// pickSession выбирает cookie СДО при запуске.
+//
+// Обычно главная — cookie из state.json: её мог прислать /cookie или обновить перезаход через SSO,
+// и она свежее той, что когда-то вписали в .env. Но если в .env теперь другая cookie, чем
+// при прошлом запуске, значит её только что поменяли руками — тогда берём её.
+// fromEnv — cookie взята из .env вместо сохранённой.
+func pickSession(store *storage.Store, envValue string) (session string, fromEnv bool) {
+	env := normSession(envValue)
+	store.Update(func(s *storage.State) {
+		session = s.MoodleSession
+		if env == "" {
+			return
+		}
+		h := sessionHash(env)
+		changed := h != s.EnvSessionHash
+		// Раньше отпечаток не запоминался: тогда доверяем .env, только если сохранённая cookie уже не работает.
+		if s.EnvSessionHash == "" && !s.SessionDead && s.MoodleSession != "" {
+			changed = false
+		}
+		s.EnvSessionHash = h
+		if session == "" || (changed && env != normSession(s.MoodleSession)) {
+			fromEnv = session != ""
+			session = env
+			s.MoodleSession = env
+			s.SessionDead = false // новую cookie надо проверить, а не считать мёртвой заранее
+		}
+	})
+	return session, fromEnv
 }

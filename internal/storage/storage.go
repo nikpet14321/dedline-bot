@@ -97,6 +97,9 @@ type QueuedMsg struct {
 type State struct {
 	MoodleSession string `json:"moodle_session"`
 	SessionDead   bool   `json:"session_dead"` // о протухшей сессии уже предупредили
+	// Отпечаток (sha256) cookie из .env, которую бот видел последней: если в .env
+	// появилась другая — значит, её только что вписали, и она свежее той, что в state.json.
+	EnvSessionHash string `json:"env_session_hash,omitempty"`
 
 	// Cookie KEYCLOAK_IDENTITY сессии SSO МИРЭА: по ней бот сам перезаходит в СДО.
 	SSOIdentity  string    `json:"sso_identity,omitempty"`
