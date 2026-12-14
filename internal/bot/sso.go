@@ -112,6 +112,7 @@ func (b *Bot) tryRelogin(ctx context.Context) bool {
 		s.MoodleSession = b.sdo.Session()
 		s.SSOIdentity = b.sdo.SSO() // SSO могла выдать обновлённую cookie
 		s.LastRelogin = time.Now()
+		s.Week.Relogins++
 		wasDead = s.SessionDead
 		s.SessionDead = false
 	})

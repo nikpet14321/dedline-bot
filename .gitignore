@@ -4,3 +4,4 @@ state.json.tmp
 /dedline-bot
 /dist/
 .DS_Store
+backups/

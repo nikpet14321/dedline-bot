@@ -60,6 +60,9 @@ func (b *Bot) handleErr(ctx context.Context, key string, err error) {
 		b.store.Update(func(s *storage.State) {
 			notify = !s.SessionDead
 			s.SessionDead = true
+			if notify {
+				s.Week.SessionLost++
+			}
 		})
 		if notify {
 			log.Printf("[%s] сессия СДО истекла", key)
@@ -76,6 +79,7 @@ func (b *Bot) handleErr(ctx context.Context, key string, err error) {
 	b.store.Update(func(s *storage.State) {
 		s.ErrorStreak[key]++
 		streak = s.ErrorStreak[key]
+		s.Week.Errors[key]++
 		s.LastErrors[key] = err.Error()
 	})
 	log.Printf("[%s] ошибка (%d раз подряд): %v", key, streak, err)
@@ -95,6 +99,7 @@ func (b *Bot) clearErr(ctx context.Context, key string, sdoOK bool) {
 		hadErr = s.ErrorStreak[key] >= errorsBeforeAlert // админу писали об ошибке
 		delete(s.LastErrors, key)
 		delete(s.ErrorStreak, key)
+		s.Week.Checks[key]++
 		if sdoOK {
 			wasDead = s.SessionDead
 			s.SessionDead = false
@@ -118,7 +123,7 @@ func (b *Bot) hasSession() bool {
 // ---------- дедлайны ----------
 
 func (b *Bot) checkDeadlines(ctx context.Context) {
-	b.flushQueued(ctx)         // утром — то, что отложили на тихие часы
+	b.housekeeping(ctx)        // отложенное с ночи, резервная копия, недельный отчёт
 	defer b.updatePinned(ctx)  // закреплённый список в группе
 	defer b.sendReminders(ctx) // напоминания идут даже если СДО сейчас недоступна
 
@@ -207,6 +212,9 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 			}
 		}
 		s.DeadlinesInit = true
+		s.Week.NewDeadlines += len(added)
+		s.Week.Moved += len(moved)
+		s.Week.Removed += len(removed)
 		for _, d := range s.Deadlines {
 			if d.Time > now.Unix() {
 				total++
@@ -295,6 +303,7 @@ func (b *Bot) sendReminders(ctx context.Context) {
 				d.Sent[reminders[i].key] = true
 			}
 		}
+		s.Week.Reminders += len(items)
 	})
 	if len(items) == 0 {
 		return
@@ -384,6 +393,7 @@ func (b *Bot) checkCourses(ctx context.Context) {
 			}
 		}
 		s.CoursesInit = true
+		s.Week.CourseChanges += len(msgs)
 	})
 	b.clearErr(ctx, "курсы", true)
 
@@ -476,6 +486,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		if !firstRun {
 			changes = schedule.Diff(s.Lessons, lessons, b.cfg.Location)
 			oldLessons = s.Lessons
+			s.Week.ScheduleChanges += len(changes)
 		}
 		s.Lessons = lessons
 		s.ScheduleWeeks = cal.Weeks

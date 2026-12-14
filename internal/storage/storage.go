@@ -57,6 +57,21 @@ type WeekMark struct {
 	End   string `json:"end"`
 }
 
+// WeekStats — счётчики для еженедельного отчёта владельцу.
+type WeekStats struct {
+	Since           time.Time      `json:"since"`
+	NewDeadlines    int            `json:"new_deadlines"`
+	Moved           int            `json:"moved"`
+	Removed         int            `json:"removed"`
+	Reminders       int            `json:"reminders"`
+	CourseChanges   int            `json:"course_changes"`
+	ScheduleChanges int            `json:"schedule_changes"`
+	Relogins        int            `json:"relogins"`     // сам зашёл в СДО через SSO
+	SessionLost     int            `json:"session_lost"` // сессия СДО терялась и пришлось просить cookie
+	Checks          map[string]int `json:"checks"`       // успешные проверки по видам
+	Errors          map[string]int `json:"errors"`       // неудачные проверки по видам
+}
+
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
 type QueuedMsg struct {
 	Text string          `json:"text"`
@@ -99,6 +114,9 @@ type State struct {
 	// Сообщения в группу, отложенные на время тихих часов.
 	Queued []QueuedMsg `json:"queued,omitempty"`
 
+	Week             WeekStats `json:"week"`
+	LastWeeklyReport time.Time `json:"last_weekly_report,omitempty"`
+
 	LastErrors  map[string]string `json:"last_errors"`
 	ErrorStreak map[string]int    `json:"error_streak"` // сколько проверок подряд падает с ошибкой
 }
@@ -139,6 +157,12 @@ func (s *State) init() {
 	}
 	if s.ErrorStreak == nil {
 		s.ErrorStreak = map[string]int{}
+	}
+	if s.Week.Checks == nil {
+		s.Week.Checks = map[string]int{}
+	}
+	if s.Week.Errors == nil {
+		s.Week.Errors = map[string]int{}
 	}
 	for _, d := range s.Deadlines {
 		if d.Sent == nil {

@@ -134,6 +134,7 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "tomorrow", Description: "Пары завтра"},
 		tgbotapi.BotCommand{Command: "week", Description: "Расписание на неделю"},
 		tgbotapi.BotCommand{Command: "nextweek", Description: "Расписание на следующую неделю"},
+		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
 	)
 	if _, err := b.api.Request(cmds); err != nil {
@@ -323,6 +324,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, fmt.Sprintf("ID этого чата: <code>%d</code>", m.Chat.ID))
 	case "deadlines", "dl":
 		b.replyScreen(m, b.deadlinesScreen())
+	case "exams", "exam", "session":
+		b.replyScreen(m, b.examsScreen())
 	case "today":
 		b.replyScreen(m, b.dayScreen(time.Now().In(b.cfg.Location)))
 	case "tomorrow":
@@ -362,6 +365,7 @@ func (b *Bot) helpText(admin bool) string {
 /tomorrow — пары завтра
 /week — расписание на неделю
 /nextweek — на следующую неделю
+/exams — зачёты, экзамены и сколько до сессии
 /chatid — ID этого чата
 /myid — твой Telegram ID
 
@@ -519,6 +523,9 @@ func (b *Bot) statusText() string {
 		fmt.Fprintf(&sb, "Курсов: %d, элементов: %d (проверка: %s)\n", len(s.Courses), acts, ago(s.LastCoursesCheck))
 		fmt.Fprintf(&sb, "Расписание %s: пар %d (проверка: %s)\n", esc(s.ScheduleGroupName), len(s.Lessons), ago(s.LastScheduleCheck))
 		fmt.Fprintf(&sb, "Чат группы: %d\n", b.cfg.GroupChatID)
+		if bk := b.store.Backups(); len(bk) > 0 {
+			fmt.Fprintf(&sb, "Резервных копий: %d (последняя %s)\n", len(bk), backupDate(bk[len(bk)-1]))
+		}
 		for k, v := range s.LastErrors {
 			fmt.Fprintf(&sb, "\n⚠️ %s: <code>%s</code>", esc(k), esc(v))
 		}

@@ -165,6 +165,7 @@ func menuKeyboard(admin bool) *tgbotapi.InlineKeyboardMarkup {
 	rows := [][]tgbotapi.InlineKeyboardButton{
 		row(btn("📋 Дедлайны", "dl"), btn("🗓 Сегодня", "d:today")),
 		row(btn("🗓 Завтра", "d:tomorrow"), btn("📅 Неделя", "w:this")),
+		row(btn("🎓 Зачёты и экзамены", "ex")),
 	}
 	if admin {
 		rows = append(rows, row(btn("📊 Статус", "st"), btn("🔄 Проверить", "chk")))
@@ -276,6 +277,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		sc = b.weekScreen(mondayOf(day))
 	case data == "dl":
 		sc = b.deadlinesScreen()
+	case data == "ex":
+		sc = b.examsScreen()
 	case data == "menu":
 		sc = b.menuScreen(cq.From.ID, private)
 	case data == "st" || data == "chk":
