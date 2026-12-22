@@ -52,6 +52,8 @@ type Bot struct {
 	sched    *schedule.Client
 	checkNow chan struct{}
 
+	teachers teacherCache // расписания преподавателей для приложения
+
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
@@ -361,6 +363,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdAdd(ctx, m)
 	case "manual", "mine":
 		b.replyScreen(m, b.manualScreen())
+	case "edit":
+		b.cmdEdit(ctx, m)
 	case "del":
 		b.cmdDel(ctx, m)
 	case "exams", "exam", "session":
@@ -512,6 +516,7 @@ func (b *Bot) scheduleData() (map[string]storage.Lesson, []storage.WeekMark) {
 	b.store.View(func(s *storage.State) {
 		lessons = make(map[string]storage.Lesson, len(s.Lessons))
 		for k, v := range s.Lessons {
+			v.Groups = nil // в расписании своей группы не нужны и только мешали бы объединять пары подряд
 			lessons[k] = v
 		}
 		weeks = append(weeks, s.ScheduleWeeks...)

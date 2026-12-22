@@ -1,7 +1,7 @@
 package bot
 
 // Свои дедлайны: то, чего нет в СДО («реферат к пятнице», сказанный на паре).
-// Добавлять и удалять могут владелец бота и редакторы (EDITORS). Такие дедлайны
+// Добавлять, менять и удалять могут владелец бота и редакторы (EDITORS). Такие дедлайны
 // попадают в закреп, /deadlines и напоминания так же, как задания из СДО.
 
 import (
@@ -19,7 +19,10 @@ import (
 	"dedline-bot/internal/storage"
 )
 
-const manualKind = "manual"
+const (
+	manualKind = "manual"
+	noCourse   = "Своё" // вместо предмета, если его не указали
+)
 
 const addHelp = `✍️ <b>Свой дедлайн</b> (то, чего нет в СДО)
 
@@ -32,6 +35,7 @@ const addHelp = `✍️ <b>Свой дедлайн</b> (то, чего нет в
 Время необязательно (по умолчанию 23:59). «Курс:» перед названием — тоже.
 
 /manual — список своих дедлайнов (там же кнопки удаления)
+/edit номер новая_дата [время] [название] — изменить
 /del номер — удалить`
 
 func (b *Bot) isEditorID(id int64) bool {
@@ -63,10 +67,31 @@ var (
 
 // parseAdd разбирает «25.12 18:00 Физика: реферат». Возвращает срок, курс (может быть пустым) и название.
 func parseAdd(args string, now time.Time, loc *time.Location) (time.Time, string, string, error) {
+	when, rest, err := parseWhen(args, now, loc)
+	if err != nil {
+		return time.Time{}, "", "", err
+	}
+	if rest == "" {
+		return time.Time{}, "", "", errors.New("не хватает названия")
+	}
+	course, name := splitCourse(rest)
+	return when, course, name, nil
+}
+
+// splitCourse делит «Физика: реферат» на курс и название.
+func splitCourse(s string) (course, name string) {
+	if i := strings.Index(s, ":"); i > 0 && i <= 40 && strings.TrimSpace(s[i+1:]) != "" {
+		return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+1:])
+	}
+	return "", s
+}
+
+// parseWhen разбирает срок в начале строки и возвращает его вместе с остатком.
+func parseWhen(args string, now time.Time, loc *time.Location) (time.Time, string, error) {
 	now = now.In(loc)
 	f := strings.Fields(args)
 	if len(f) == 0 {
-		return time.Time{}, "", "", errors.New("нужны дата и название")
+		return time.Time{}, "", errors.New("нужны дата и название")
 	}
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	var day time.Time
@@ -87,7 +112,7 @@ func parseAdd(args string, now time.Time, loc *time.Location) (time.Time, string
 		dateGiven = true
 		m := dateRe.FindStringSubmatch(f[0])
 		if m == nil {
-			return time.Time{}, "", "", fmt.Errorf("не понял дату %q", f[0])
+			return time.Time{}, "", fmt.Errorf("не понял дату %q", f[0])
 		}
 		d, _ := strconv.Atoi(m[1])
 		mo, _ := strconv.Atoi(m[2])
@@ -100,11 +125,11 @@ func parseAdd(args string, now time.Time, loc *time.Location) (time.Time, string
 			}
 		}
 		if mo < 1 || mo > 12 || d < 1 || d > 31 {
-			return time.Time{}, "", "", fmt.Errorf("нет такой даты: %s", f[0])
+			return time.Time{}, "", fmt.Errorf("нет такой даты: %s", f[0])
 		}
 		day = time.Date(y, time.Month(mo), d, 0, 0, 0, 0, loc)
 		if day.Day() != d { // 31.02 и т.п.
-			return time.Time{}, "", "", fmt.Errorf("нет такой даты: %s", f[0])
+			return time.Time{}, "", fmt.Errorf("нет такой даты: %s", f[0])
 		}
 	}
 	f = f[1:]
@@ -115,7 +140,7 @@ func parseAdd(args string, now time.Time, loc *time.Location) (time.Time, string
 			hh, _ = strconv.Atoi(m[1])
 			mm, _ = strconv.Atoi(m[2])
 			if hh > 23 || mm > 59 {
-				return time.Time{}, "", "", fmt.Errorf("нет такого времени: %s", f[0])
+				return time.Time{}, "", fmt.Errorf("нет такого времени: %s", f[0])
 			}
 			f = f[1:]
 		}
@@ -128,19 +153,10 @@ func parseAdd(args string, now time.Time, loc *time.Location) (time.Time, string
 		case dateGiven && !explicitYear && now.Sub(when) > 24*time.Hour:
 			when = when.AddDate(1, 0, 0) // «10.01» в декабре — это январь следующего года
 		default:
-			return time.Time{}, "", "", errors.New("этот срок уже прошёл")
+			return time.Time{}, "", errors.New("этот срок уже прошёл")
 		}
 	}
-
-	rest := strings.TrimSpace(strings.Join(f, " "))
-	if rest == "" {
-		return time.Time{}, "", "", errors.New("не хватает названия")
-	}
-	course, name := "", rest
-	if i := strings.Index(rest, ":"); i > 0 && i <= 40 && strings.TrimSpace(rest[i+1:]) != "" {
-		course, name = strings.TrimSpace(rest[:i]), strings.TrimSpace(rest[i+1:])
-	}
-	return when, course, name, nil
+	return when, strings.Join(f, " "), nil
 }
 
 func userName(u *tgbotapi.User) string {
@@ -183,7 +199,7 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 // saveManual записывает свой дедлайн в состояние и возвращает его копию.
 func (b *Bot) saveManual(when time.Time, course, name, by string) storage.Deadline {
 	if course == "" {
-		course = "Своё"
+		course = noCourse
 	}
 	var d storage.Deadline
 	b.store.Update(func(s *storage.State) {
@@ -239,8 +255,104 @@ func (b *Bot) manualScreen() screen {
 			rows = append(rows, row(btn(cut(fmt.Sprintf("🗑 №%d · %s · %s", -d.ID, t.Format("02.01"), d.Name), 40), fmt.Sprintf("rm:%d", -d.ID))))
 		}
 	}
-	sb.WriteString("\nУдалить: кнопкой ниже или /del номер.")
+	sb.WriteString("\nИзменить: /edit номер новая_дата [время] [название].\nУдалить: кнопкой ниже или /del номер.")
 	return screen{sb.String(), keyboard(rows...)}
+}
+
+// editManual меняет свой дедлайн №n. Пустые курс и название остаются прежними.
+// Если сдвинулся срок, напоминания отсчитываются заново.
+func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, name string, by *tgbotapi.User, announce bool) (storage.Deadline, error) {
+	if by == nil || !b.isEditorID(by.ID) {
+		return storage.Deadline{}, errors.New("менять дедлайны могут только владелец бота и редакторы")
+	}
+	var old, cur storage.Deadline
+	found := false
+	b.store.Update(func(s *storage.State) {
+		d, ok := s.Deadlines[manualKey(n)]
+		if !ok || d.Kind != manualKind {
+			return
+		}
+		found, old = true, *d
+		if course != "" {
+			d.Course = course
+		}
+		if name != "" {
+			d.Name = name
+		}
+		if d.Time != when.Unix() {
+			d.Time, d.Sent = when.Unix(), map[string]bool{}
+			markPassed(d, b.now())
+		}
+		cur = *d
+	})
+	if !found {
+		return cur, fmt.Errorf("своего дедлайна №%d нет (может, уже удалён)", n)
+	}
+	if old.Time == cur.Time && old.Name == cur.Name && old.Course == cur.Course {
+		return cur, nil
+	}
+	if announce {
+		loc := b.cfg.Location
+		text := fmt.Sprintf("✏️ <b>Дедлайн изменён</b> (изменил(а) %s)\n\n%s", esc(userName(by)), deadlineLine(&cur, loc, b.now()))
+		if old.Time != cur.Time {
+			text += "\n   было: " + shortDate(time.Unix(old.Time, 0).In(loc))
+		}
+		if old.Name != cur.Name || old.Course != cur.Course {
+			text += fmt.Sprintf("\n   раньше назывался: %s — %s", esc(old.Course), esc(old.Name))
+		}
+		b.postGroup(ctx, text, keyboard(row(btn("📋 Все дедлайны", "dl"))))
+	}
+	b.updatePinned(ctx)
+	return cur, nil
+}
+
+const editHelp = `✏️ <b>Изменить свой дедлайн</b>
+
+<code>/edit 3 26.12</code> — перенести №3 на 26 декабря, время прежнее
+<code>/edit 3 26.12 18:00</code> — новые дата и время
+<code>/edit 3 26.12 18:00 Физика: реферат</code> — ещё и название
+
+Номера — в /manual.`
+
+func (b *Bot) cmdEdit(ctx context.Context, m *tgbotapi.Message) {
+	f := strings.Fields(m.CommandArguments())
+	if len(f) < 2 {
+		b.reply(m, editHelp)
+		return
+	}
+	if m.From == nil || !b.isEditorID(m.From.ID) {
+		b.reply(m, "Менять дедлайны могут только владелец бота и редакторы (настройка EDITORS).")
+		return
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(f[0], "№"))
+	if err != nil || n <= 0 {
+		b.reply(m, "❌ Первым должен идти номер дедлайна.\n\n"+editHelp)
+		return
+	}
+	f = f[1:]
+	if len(f) == 1 || !clockRe.MatchString(f[1]) { // время не указали — оставляем прежнее
+		clock := ""
+		b.store.View(func(s *storage.State) {
+			if d, ok := s.Deadlines[manualKey(n)]; ok {
+				clock = time.Unix(d.Time, 0).In(b.cfg.Location).Format("15:04")
+			}
+		})
+		if clock != "" {
+			f = append([]string{f[0], clock}, f[1:]...)
+		}
+	}
+	when, rest, err := parseWhen(strings.Join(f, " "), b.now(), b.cfg.Location)
+	if err != nil {
+		b.reply(m, "❌ "+esc(err.Error())+"\n\n"+editHelp)
+		return
+	}
+	course, name := splitCourse(rest)
+	d, err := b.editManual(ctx, n, when, course, name, m.From, m.Chat.ID != b.cfg.GroupChatID)
+	if err != nil {
+		b.reply(m, "❌ "+esc(err.Error()))
+		return
+	}
+	b.reply(m, fmt.Sprintf("✏️ Дедлайн №%d теперь такой:\n%s", n, deadlineLine(&d, b.cfg.Location, b.now())))
 }
 
 // removeManual удаляет свой дедлайн №n. Возвращает строку о нём (для сообщения) или ошибку.

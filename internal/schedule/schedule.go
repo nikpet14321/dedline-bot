@@ -4,6 +4,7 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -36,26 +37,68 @@ type searchResp struct {
 	} `json:"data"`
 }
 
-// FindGroup ищет группу по точному названию и возвращает её id в API расписания.
-func (c *Client) FindGroup(ctx context.Context, name string) (int, string, error) {
-	u := c.base + "/schedule/api/search?limit=50&match=" + url.QueryEscape(name)
-	body, err := c.get(ctx, u)
+// Чьё расписание: так их нумерует API МИРЭА.
+const (
+	targetGroup   = 1
+	targetTeacher = 2
+)
+
+// ErrNotFound — такого расписания на сайте нет.
+var ErrNotFound = errors.New("расписание: не найдено")
+
+func (c *Client) search(ctx context.Context, match string) (*searchResp, error) {
+	body, err := c.get(ctx, c.base+"/schedule/api/search?limit=50&match="+url.QueryEscape(match))
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
 	var r searchResp
 	if err := json.Unmarshal(body, &r); err != nil {
-		return 0, "", fmt.Errorf("поиск группы: %w", err)
+		return nil, fmt.Errorf("поиск в расписании: %w", err)
+	}
+	return &r, nil
+}
+
+// Teacher — преподаватель в API расписания.
+type Teacher struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// FindTeachers ищет преподавателей по части имени.
+func (c *Client) FindTeachers(ctx context.Context, match string) ([]Teacher, error) {
+	r, err := c.search(ctx, match)
+	if err != nil {
+		return nil, err
+	}
+	out := []Teacher{}
+	for _, d := range r.Data {
+		if d.ScheduleTarget != targetTeacher {
+			continue
+		}
+		name := d.FullTitle
+		if name == "" {
+			name = d.TargetTitle
+		}
+		out = append(out, Teacher{d.ID, name})
+	}
+	return out, nil
+}
+
+// FindGroup ищет группу по точному названию и возвращает её id в API расписания.
+func (c *Client) FindGroup(ctx context.Context, name string) (int, string, error) {
+	r, err := c.search(ctx, name)
+	if err != nil {
+		return 0, "", err
 	}
 	for _, d := range r.Data {
-		if d.ScheduleTarget == 1 && (strings.EqualFold(d.TargetTitle, name) || strings.EqualFold(d.FullTitle, name)) {
+		if d.ScheduleTarget == targetGroup && (strings.EqualFold(d.TargetTitle, name) || strings.EqualFold(d.FullTitle, name)) {
 			return d.ID, d.TargetTitle, nil
 		}
 	}
 	return 0, "", fmt.Errorf("группа %q не найдена в расписании", name)
 }
 
-// Calendar — расписание группы: пары и служебные отметки недель.
+// Calendar — расписание группы или преподавателя: пары и служебные отметки недель.
 type Calendar struct {
 	Lessons map[string]storage.Lesson
 	Weeks   []storage.WeekMark
@@ -63,7 +106,16 @@ type Calendar struct {
 
 // Fetch скачивает iCal группы и разбирает его.
 func (c *Client) Fetch(ctx context.Context, groupID int) (*Calendar, error) {
-	body, err := c.get(ctx, fmt.Sprintf("%s/schedule/api/ical/1/%d", c.base, groupID))
+	return c.fetch(ctx, targetGroup, groupID)
+}
+
+// FetchTeacher скачивает расписание преподавателя.
+func (c *Client) FetchTeacher(ctx context.Context, id int) (*Calendar, error) {
+	return c.fetch(ctx, targetTeacher, id)
+}
+
+func (c *Client) fetch(ctx context.Context, target, id int) (*Calendar, error) {
+	body, err := c.get(ctx, fmt.Sprintf("%s/schedule/api/ical/%d/%d", c.base, target, id))
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +152,9 @@ func (c *Client) get(ctx context.Context, u string) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("расписание: HTTP %d", resp.StatusCode)

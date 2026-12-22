@@ -154,6 +154,7 @@ a { color: var(--link); }
 .pair .kind span { color: var(--muted); font-weight: 400; }
 .pair h3 { font-size: 16.5px; font-weight: 650; line-height: 1.28; margin: 1px 0 3px; }
 .pair p { font-size: 14px; color: var(--muted); }
+.pair .who button { display: block; padding: 3px 0; margin: -1px 0; color: var(--link); }
 .hole { display: grid; grid-template-columns: 44px 15px 1fr; column-gap: 12px; font-size: 13.5px; color: var(--muted); }
 .hole > :last-child { background: var(--soft); border-radius: 12px; padding: 3px 11px; justify-self: start; }
 .k-lecture { --k: var(--lecture); } .k-practice { --k: var(--practice); } .k-lab { --k: var(--lab); }
@@ -213,12 +214,15 @@ a { color: var(--link); }
 #pager { position: relative; margin: 0 calc(-1 * var(--gap)); padding: 0 var(--gap); overflow-x: clip; touch-action: pan-y; }
 .pane.gone { position: absolute; top: 0; left: var(--gap); right: var(--gap); pointer-events: none; }
 @supports not (overflow-x: clip) { body { overflow-x: hidden; } }
+.tools { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; }
+.tools .seg { flex: 1; margin: 0; }
 .wk { padding: 13px 16px; display: block; width: 100%; }
 .wk .d { display: flex; justify-content: space-between; font-weight: 650; font-size: 15.5px; margin-bottom: 5px; }
 .wk .d span { color: var(--muted); font-weight: 400; font-size: 14px; }
 .wk .r { display: grid; grid-template-columns: 44px 8px minmax(0, 1fr) auto; gap: 8px; font-size: 14.5px; padding: 3px 0; align-items: baseline; }
 .wk .r i { width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
 .wk .r em { font-style: normal; color: var(--muted); font-size: 13px; max-width: 100px; text-align: right; }
+.wk .gs { display: block; font-size: 13px; }
 .wk .control { color: var(--control); font-weight: 650; }
 
 /* ---------- сессия ---------- */
@@ -280,6 +284,10 @@ details[open] > summary svg { transform: rotate(90deg); }
 }
 .field input::placeholder { color: var(--muted); opacity: .8; }
 .field input:focus { outline: 0; border-color: var(--link); }
+.find { position: relative; }
+.find svg { position: absolute; left: 15px; top: 15px; color: var(--muted); pointer-events: none; }
+.find input { padding-left: 44px; }
+.find + div > section:first-child { margin-top: 20px; }
 .two { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 10px; }
 .quick { display: flex; gap: 8px; margin: -2px 0 16px; flex-wrap: wrap; }
 .quick button { background: var(--soft); border-radius: 18px; padding: 8px 14px; font-size: 14.5px; }
@@ -331,6 +339,12 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border-radius
 #sheet .btn { margin-top: 10px; }
 #sheet .now { padding: 0; background: none; border: 0; border-radius: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 @keyframes up { from { transform: translateY(60px); opacity: 0; } }
+/* тонкая полоска сверху: на экране прошлые данные, свежие загружаются */
+body.sync::after {
+  content: ""; position: fixed; z-index: 8; top: var(--safe-t); left: 0; height: 2.5px; width: 34%; border-radius: 2px;
+  background: var(--link); animation: sync 1.1s ease-in-out infinite;
+}
+@keyframes sync { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
 #toast {
   position: fixed; left: 50%; bottom: calc(var(--bar) + var(--safe-b) + 24px); transform: translate(-50%, 16px) scale(.96); z-index: 9;
   background: var(--ink); color: var(--card); padding: 12px 19px; border-radius: 22px; font-size: 15px; width: max-content; max-width: calc(100vw - 32px);

@@ -106,6 +106,32 @@ func TestManualDeadlines(t *testing.T) {
 		t.Fatalf("нет в /deadlines:\n%s", b.deadlinesText())
 	}
 
+	// Изменение: без времени остаётся прежнее, без названия — прежнее название; напоминания сбрасываются.
+	b.store.Update(func(s *storage.State) { s.Deadlines["m1"].Sent["7d"] = true })
+	next := time.Now().In(b.cfg.Location).AddDate(0, 0, 20)
+	b.handleMessage(ctx, msg(999, 999, "/edit 1 "+next.Format("02.01")))
+	b.store.View(func(s *storage.State) { d = s.Deadlines["m1"] })
+	if !d.Sent["7d"] {
+		t.Fatal("чужой не должен менять")
+	}
+	b.handleMessage(ctx, msg(555, 555, "/edit 1 "+next.Format("02.01")))
+	b.store.View(func(s *storage.State) { d = s.Deadlines["m1"] })
+	if got := time.Unix(d.Time, 0).In(b.cfg.Location).Format("02.01 15:04"); got != next.Format("02.01")+" 23:59" || d.Name != "реферат по оптике" || d.Course != "Физика" || d.Sent["7d"] {
+		t.Fatalf("после переноса: %s %+v", got, d)
+	}
+	if !sentTo(groupID, "Дедлайн изменён") || !sentTo(555, "теперь такой") {
+		t.Fatal("нет ответа или объявления об изменении")
+	}
+	b.handleMessage(ctx, msg(555, 555, "/edit 1 "+next.Format("02.01")+" 18:00 Химия: доклад"))
+	b.store.View(func(s *storage.State) { d = s.Deadlines["m1"] })
+	if d.Name != "доклад" || d.Course != "Химия" || time.Unix(d.Time, 0).In(b.cfg.Location).Hour() != 18 {
+		t.Fatalf("после переименования: %+v", d)
+	}
+	b.handleMessage(ctx, msg(555, 555, "/edit 77 "+next.Format("02.01")))
+	if !sentTo(555, "дедлайна №77 нет") {
+		t.Fatal("нет ошибки про чужой номер")
+	}
+
 	// Удаление кнопкой: чужому отказ, редактору — удаление.
 	press := func(from int64) {
 		b.handleCallback(ctx, &tgbotapi.CallbackQuery{ID: "cb", Data: "rm:1", From: &tgbotapi.User{ID: from, FirstName: "Аня"},

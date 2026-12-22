@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"regexp"
 	"strings"
 	"time"
 
@@ -137,7 +138,9 @@ func parseCalendar(data string, loc *time.Location) (map[string]storage.Lesson, 
 		case "LOCATION":
 			cur.Location = strings.TrimSpace(unescapeText(p.value))
 		case "DESCRIPTION":
-			cur.Teacher = teacherFrom(unescapeText(p.value))
+			var teachers []string
+			teachers, cur.Groups = parseDescription(unescapeText(p.value))
+			cur.Teacher = strings.Join(teachers, ", ")
 		case "DTSTART":
 			cur.Start, cur.AllDay = parseTime(p.value, p.params, loc)
 		case "DTEND":
@@ -156,19 +159,31 @@ func parseCalendar(data string, loc *time.Location) (map[string]storage.Lesson, 
 	return lessons, weeks
 }
 
-// teacherFrom вытаскивает строки «Преподаватель: ...» из описания пары.
-func teacherFrom(desc string) string {
-	var names []string
+var groupRe = regexp.MustCompile(`^\p{Lu}{2,6}-\d{2}-\d{2}`)
+
+// parseDescription достаёт из описания пары преподавателей и группы. Сайт пишет их по-разному:
+// «Преподаватель: Имя», «Преподаватели:» и имена с новой строки, «Группа: …», «Группы:» и список,
+// а в календаре преподавателя группы часто идут вообще без заголовка.
+func parseDescription(desc string) (teachers, groups []string) {
+	var list *[]string // куда складываем строки под заголовком
 	for _, line := range strings.Split(desc, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "Преподавател") { // Преподаватель / Преподаватели
+		head, value, ok := strings.Cut(line, ":")
+		switch {
+		case line == "":
+			list = nil
+			continue
+		case ok && strings.HasPrefix(head, "Преподавател"):
+			list, line = &teachers, strings.TrimSpace(value)
+		case ok && strings.HasPrefix(head, "Групп"):
+			list, line = &groups, strings.TrimSpace(value)
+		case list == nil && groupRe.MatchString(line):
+			groups = append(groups, line)
 			continue
 		}
-		if _, name, ok := strings.Cut(line, ":"); ok {
-			if name = strings.TrimSpace(name); name != "" {
-				names = append(names, name)
-			}
+		if list != nil && line != "" {
+			*list = append(*list, line)
 		}
 	}
-	return strings.Join(names, ", ")
+	return teachers, groups
 }

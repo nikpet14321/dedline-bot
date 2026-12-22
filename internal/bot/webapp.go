@@ -207,8 +207,13 @@ func (b *Bot) webHandler() http.Handler {
 	for pattern, h := range map[string]http.HandlerFunc{
 		"GET /api/state":                 b.guard(forAll, b.apiState),
 		"GET /api/schedule":              b.guard(forAll, b.apiSchedule),
+		"GET /api/subjects":              b.guard(forAll, b.apiSubjects),
+		"GET /api/subject":               b.guard(forAll, b.apiSubject),
+		"GET /api/teachers":              b.guard(forAll, b.apiTeachers),
+		"GET /api/teacher/{id}":          b.guard(forAll, b.apiTeacher),
 		"GET /api/feed":                  b.guard(forAll, b.apiFeed),
 		"POST /api/deadlines":            b.guard(forEditor, b.apiAddDeadline),
+		"POST /api/deadlines/{n}":        b.guard(forEditor, b.apiEditDeadline),
 		"POST /api/deadlines/{n}/delete": b.guard(forEditor, b.apiDeleteDeadline),
 		"GET /api/grades":                b.guard(forAdmin, b.apiGrades),
 		"GET /api/courses":               b.guard(forAdmin, b.apiCourses),

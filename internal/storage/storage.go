@@ -50,6 +50,8 @@ type Lesson struct {
 	AllDay   bool     `json:"all_day,omitempty"`
 	RRule    string   `json:"rrule,omitempty"`
 	ExDates  []string `json:"exdates,omitempty"`
+
+	Groups []string `json:"-"` // какие группы на паре; нужно только в расписании преподавателя, в файл не пишем
 }
 
 // WeekMark — служебная отметка расписания: «12 неделя», «Сессия». Даты "20060102", End не включается.

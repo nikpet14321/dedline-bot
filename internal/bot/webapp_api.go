@@ -102,7 +102,11 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	if group == "" {
 		group = b.cfg.ScheduleGroup
 	}
+	// Две недели расписания сразу: приложению не нужен второй запрос, чтобы показать первый экран.
+	days := scheduleDays(lessons, weeks, startOfDay(now), stateDays, loc)
 	return map[string]any{
+		"days":      days,
+		"loaded":    len(lessons) > 0,
 		"user":      map[string]any{"id": u.ID, "name": u.FirstName, "admin": b.isAdminID(u.ID), "editor": b.isEditorID(u.ID)},
 		"group":     group,
 		"tz":        loc.String(),
@@ -136,11 +140,12 @@ func (b *Bot) quietText() string {
 // ---------- расписание ----------
 
 type lessonDTO struct {
-	Kind     string `json:"type"` // для цвета: lecture, practice, lab, self, control, other
-	TypeName string `json:"typeName"`
-	Title    string `json:"title"`
-	Location string `json:"location,omitempty"`
-	Teacher  string `json:"teacher,omitempty"`
+	Kind     string   `json:"type"` // для цвета: lecture, practice, lab, self, control, other
+	TypeName string   `json:"typeName"`
+	Title    string   `json:"title"`
+	Location string   `json:"location,omitempty"`
+	Teacher  string   `json:"teacher,omitempty"`
+	Groups   []string `json:"groups,omitempty"` // только в расписании преподавателя
 }
 
 func newLessonDTO(l storage.Lesson) lessonDTO {
@@ -158,7 +163,7 @@ func newLessonDTO(l storage.Lesson) lessonDTO {
 	case t.name == "самостоятельная работа":
 		kind = "self"
 	}
-	return lessonDTO{Kind: kind, TypeName: t.name, Title: title, Location: l.Location, Teacher: l.Teacher}
+	return lessonDTO{Kind: kind, TypeName: t.name, Title: title, Location: l.Location, Teacher: l.Teacher, Groups: l.Groups}
 }
 
 type blockDTO struct {
@@ -178,33 +183,50 @@ type dayDTO struct {
 	Blocks []blockDTO `json:"blocks"`
 }
 
-const maxScheduleDays = 42
+const (
+	maxScheduleDays = 42
+	stateDays       = 14 // сколько дней расписания отдаём сразу вместе с состоянием
+)
 
-func (b *Bot) apiSchedule(_ context.Context, r *http.Request, _ webapp.User) (any, error) {
-	loc := b.cfg.Location
-	from, err := time.ParseInLocation(dateKey, r.URL.Query().Get("from"), loc)
-	if err != nil {
-		return nil, apiErr{http.StatusBadRequest, "Не понял дату."}
+func newDayDTO(day time.Time, weeks []storage.WeekMark, occ []schedule.Occurrence) dayDTO {
+	d := dayDTO{Day: day.Format(dateKey), Week: schedule.WeekTitle(weeks, day), Blocks: []blockDTO{}}
+	for _, bl := range buildBlocks(occ) {
+		x := blockDTO{Pairs: bl.pairsLabel(false), Short: bl.pairsLabel(true), Count: bl.count(), Start: bl.start.Unix(), End: bl.end.Unix(),
+			From: bl.start.Format("15:04"), To: bl.end.Format("15:04")}
+		for _, l := range bl.lessons {
+			x.Lessons = append(x.Lessons, newLessonDTO(l))
+		}
+		d.Blocks = append(d.Blocks, x)
 	}
-	n, _ := strconv.Atoi(r.URL.Query().Get("days"))
-	n = min(max(n, 1), maxScheduleDays)
+	return d
+}
 
-	lessons, weeks := b.scheduleData()
-	days := []dayDTO{}
+func scheduleDays(lessons map[string]storage.Lesson, weeks []storage.WeekMark, from time.Time, n int, loc *time.Location) []dayDTO {
+	days := make([]dayDTO, 0, n)
 	for i := 0; i < n; i++ {
 		day := from.AddDate(0, 0, i)
-		d := dayDTO{Day: day.Format(dateKey), Week: schedule.WeekTitle(weeks, day), Blocks: []blockDTO{}}
-		for _, bl := range buildBlocks(schedule.LessonsOn(lessons, day, loc)) {
-			x := blockDTO{Pairs: bl.pairsLabel(false), Short: bl.pairsLabel(true), Count: bl.count(), Start: bl.start.Unix(), End: bl.end.Unix(),
-				From: bl.start.Format("15:04"), To: bl.end.Format("15:04")}
-			for _, l := range bl.lessons {
-				x.Lessons = append(x.Lessons, newLessonDTO(l))
-			}
-			d.Blocks = append(d.Blocks, x)
-		}
-		days = append(days, d)
+		days = append(days, newDayDTO(day, weeks, schedule.LessonsOn(lessons, day, loc)))
 	}
-	return map[string]any{"loaded": len(lessons) > 0, "days": days}, nil
+	return days
+}
+
+// dayRange читает из запроса, какие дни показать.
+func (b *Bot) dayRange(r *http.Request) (time.Time, int, error) {
+	from, err := time.ParseInLocation(dateKey, r.URL.Query().Get("from"), b.cfg.Location)
+	if err != nil {
+		return time.Time{}, 0, apiErr{http.StatusBadRequest, "Не понял дату."}
+	}
+	n, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	return from, min(max(n, 1), maxScheduleDays), nil
+}
+
+func (b *Bot) apiSchedule(_ context.Context, r *http.Request, _ webapp.User) (any, error) {
+	from, n, err := b.dayRange(r)
+	if err != nil {
+		return nil, err
+	}
+	lessons, weeks := b.scheduleData()
+	return map[string]any{"loaded": len(lessons) > 0, "days": scheduleDays(lessons, weeks, from, n, b.cfg.Location)}, nil
 }
 
 // ---------- свои дедлайны ----------
@@ -214,7 +236,8 @@ const (
 	maxCourseLen = 40 // как в /add: дальше двоеточие уже не считается курсом
 )
 
-func (b *Bot) apiAddDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+// deadlineInput читает и проверяет форму дедлайна из приложения.
+func (b *Bot) deadlineInput(r *http.Request) (when time.Time, course, name string, err error) {
 	var in struct {
 		Date   string `json:"date"` // 2026-12-25
 		Clock  string `json:"clock"`
@@ -222,32 +245,61 @@ func (b *Bot) apiAddDeadline(ctx context.Context, r *http.Request, u webapp.User
 		Name   string `json:"name"`
 	}
 	if err := readJSON(r, &in); err != nil {
-		return nil, err
+		return when, "", "", err
 	}
-	bad := func(msg string) error { return apiErr{http.StatusBadRequest, msg} }
-	name, course := clean(in.Name), clean(in.Course)
+	bad := func(msg string) (time.Time, string, string, error) {
+		return time.Time{}, "", "", apiErr{http.StatusBadRequest, msg}
+	}
+	name, course = clean(in.Name), clean(in.Course)
 	if in.Clock == "" {
 		in.Clock = "23:59"
 	}
-	when, err := time.ParseInLocation("2006-01-02 15:04", in.Date+" "+in.Clock, b.cfg.Location)
+	when, err = time.ParseInLocation("2006-01-02 15:04", in.Date+" "+in.Clock, b.cfg.Location)
 	now := b.now()
 	switch {
 	case name == "":
-		return nil, bad("Напиши, что нужно сделать.")
+		return bad("Напиши, что нужно сделать.")
 	case utf8.RuneCountInString(name) > maxNameLen:
-		return nil, bad(fmt.Sprintf("Слишком длинное название: можно до %d символов.", maxNameLen))
+		return bad(fmt.Sprintf("Слишком длинное название: можно до %d символов.", maxNameLen))
 	case utf8.RuneCountInString(course) > maxCourseLen:
-		return nil, bad(fmt.Sprintf("Слишком длинное название предмета: можно до %d символов.", maxCourseLen))
+		return bad(fmt.Sprintf("Слишком длинное название предмета: можно до %d символов.", maxCourseLen))
 	case err != nil:
-		return nil, bad("Проверь дату и время.")
+		return bad("Проверь дату и время.")
 	case !when.After(now):
-		return nil, bad("Этот срок уже прошёл.")
+		return bad("Этот срок уже прошёл.")
 	case when.After(now.AddDate(2, 0, 0)):
-		return nil, bad("Срок слишком далеко: проверь год.")
+		return bad("Срок слишком далеко: проверь год.")
+	}
+	return when, course, name, nil
+}
+
+func (b *Bot) apiAddDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	when, course, name, err := b.deadlineInput(r)
+	if err != nil {
+		return nil, err
 	}
 	d := b.saveManual(when, course, name, userName(tgUser(u)))
 	b.announceManual(ctx, &d)
 	b.updatePinned(ctx)
+	return b.deadlineDTO(&d), nil
+}
+
+func (b *Bot) apiEditDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || n <= 0 {
+		return nil, apiErr{http.StatusBadRequest, "Непонятный номер дедлайна."}
+	}
+	when, course, name, err := b.deadlineInput(r)
+	if err != nil {
+		return nil, err
+	}
+	if course == "" { // предмет в форме стёрли
+		course = noCourse
+	}
+	d, err := b.editManual(ctx, n, when, course, name, tgUser(u), true)
+	if err != nil {
+		return nil, apiErr{http.StatusNotFound, capitalize(err.Error()) + "."}
+	}
 	return b.deadlineDTO(&d), nil
 }
 

@@ -72,7 +72,8 @@ func TestWebAccess(t *testing.T) {
 		need         access
 	}{
 		{"GET", "/api/state", forAll}, {"GET", "/api/schedule?from=20261222&days=7", forAll}, {"GET", "/api/feed", forAll},
-		{"POST", "/api/deadlines", forEditor}, {"POST", "/api/deadlines/1/delete", forEditor},
+		{"GET", "/api/subjects", forAll}, {"GET", "/api/subject?title=x", forAll}, {"GET", "/api/teachers?q=x", forAll}, {"GET", "/api/teacher/0", forAll},
+		{"POST", "/api/deadlines", forEditor}, {"POST", "/api/deadlines/1", forEditor}, {"POST", "/api/deadlines/1/delete", forEditor},
 		{"GET", "/api/grades", forAdmin}, {"GET", "/api/courses", forAdmin}, {"GET", "/api/notifications", forAdmin},
 		{"GET", "/api/status", forAdmin}, {"GET", "/api/report", forAdmin}, {"POST", "/api/check", forAdmin},
 		{"POST", "/api/pin", forAdmin}, {"POST", "/api/cookie", forAdmin}, {"POST", "/api/sso", forAdmin},
@@ -142,6 +143,27 @@ func TestWebDeadlines(t *testing.T) {
 		t.Errorf("права чужого: %v", u)
 	}
 
+	// Изменение: группа узнаёт, что было раньше; пустая правка никого не беспокоит.
+	later := time.Now().In(b.cfg.Location).AddDate(0, 0, 12).Format("2006-01-02")
+	edit := `{"date":"` + later + `","clock":"10:00","course":"","name":"Доклад"}`
+	if code, d := c.do(555, "POST", "/api/deadlines/1", edit); code != 200 || d["name"] != "Доклад" || d["clock"] != "10:00" || d["course"] != noCourse {
+		t.Errorf("изменение: %d %v", code, d)
+	}
+	if msgs := take(out); len(msgs) != 1 || !strings.Contains(msgs[0].text, "Дедлайн изменён") || !strings.Contains(msgs[0].text, "было: ") ||
+		!strings.Contains(msgs[0].text, "Физика — Реферат &lt;b&gt;") {
+		t.Errorf("изменение в группе: %+v", msgs)
+	}
+	c.do(555, "POST", "/api/deadlines/1", edit)
+	if msgs := take(out); len(msgs) != 0 {
+		t.Errorf("ничего не изменилось, а бот написал: %+v", msgs)
+	}
+	if code, _ := c.do(555, "POST", "/api/deadlines/1", `{"date":"2020-01-01","name":"x"}`); code != 400 {
+		t.Errorf("прошедший срок: %d", code)
+	}
+	if code, _ := c.do(555, "POST", "/api/deadlines/7", edit); code != 404 { // задание из СДО менять нельзя
+		t.Errorf("изменение задания СДО: %d", code)
+	}
+
 	// Задание из СДО через приложение не удалить.
 	if code, _ := c.do(555, "POST", "/api/deadlines/7/delete", "{}"); code != 404 {
 		t.Errorf("удаление задания СДО: %d", code)
@@ -156,7 +178,7 @@ func TestWebDeadlines(t *testing.T) {
 	// Лента: владелец видит и личные сообщения, остальные — только групповые.
 	_, all := c.do(adminID, "GET", "/api/feed", "")
 	_, pub := c.do(999, "GET", "/api/feed", "")
-	if a, p := len(all["items"].([]any)), len(pub["items"].([]any)); a != 4 || p != 3 {
+	if a, p := len(all["items"].([]any)), len(pub["items"].([]any)); a != 5 || p != 4 {
 		t.Errorf("лента: владельцу %d, остальным %d", a, p)
 	}
 }

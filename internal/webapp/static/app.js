@@ -146,6 +146,7 @@ const ICONS = {
   more: 'M4 7h16M4 12h16M4 17h16',
   look: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13M20 20l-4.8-4.8',
   left: 'M15 5l-7 7 7 7',
   right: 'M9 5l7 7-7 7',
 };
@@ -217,12 +218,17 @@ const dayName = (k) => WDF[wday(k)] + ', ' + dm(k);
 
 const S = {
   data: null, skew: 0, loadedAt: 0,
-  tab: 'today', sub: null,
-  days: new Map(), schedLoaded: true,
-  day: null, mode: 'day',
+  tab: 'today', sub: null, arg: null, // открытая вкладка, страница поверх неё и её данные
+  stack: [], // откуда пришли, для кнопки «Назад»
+  syncError: '',
   filter: 'all',
   pages: {}, // ответы разделов «Ещё»
 };
+
+// Расписание: дни, выбранный день и режим. Своё у группы и у каждого открытого преподавателя.
+const newSched = (path, more) => ({ path, days: new Map(), loaded: true, day: null, mode: 'day', ...more });
+const group = newSched('schedule?');
+const sched = () => (S.sub === 'teacher' ? S.arg : group);
 
 const now = () => Math.floor(Date.now() / 1000) + S.skew;
 const parts = (unix) => {
@@ -272,29 +278,71 @@ async function api(path, body) {
   return j;
 }
 
-async function loadState() {
-  const d = await api('state');
-  S.data = d;
-  S.skew = d.now - Math.floor(Date.now() / 1000);
-  S.loadedAt = Date.now();
+// Ответ «state» несёт и ближайшие две недели расписания, поэтому первому экрану хватает одного запроса.
+function applyState({ days, loaded, ...data }, at) {
+  S.data = data;
+  S.skew = data.now - Math.floor(at / 1000);
+  S.loadedAt = at;
+  group.loaded = loaded;
+  group.days = new Map(days.map((d) => [d.day, d]));
 }
 
-async function needDays(from, n) {
-  for (let i = 0; i < n; i++) {
-    if (S.days.has(addDays(from, i))) continue;
-    const r = await api('schedule?from=' + from + '&days=' + n);
-    S.schedLoaded = r.loaded;
-    for (const d of r.days) S.days.set(d.day, d);
-    return;
+async function needDays(from, n, w = group) {
+  if (hasDays(from, n, w)) return;
+  const r = await api(w.path + 'from=' + from + '&days=' + n);
+  w.loaded = r.loaded;
+  for (const d of r.days) w.days.set(d.day, d);
+  if (w === group) saveCache();
+}
+const hasDays = (from, n, w = group) => Array.from({ length: n }, (_, i) => w.days.has(addDays(from, i))).every(Boolean);
+
+// Прошлые данные на устройстве: с ними приложение открывается сразу, а свежие догружаются следом.
+// Оценки, курсы и уведомления сюда не попадают.
+const CACHE = 'cache-1', CACHE_DAYS = 5;
+const userId = (() => { try { return JSON.parse(new URLSearchParams(initData).get('user')).id; } catch { return 0; } })();
+
+function saveCache() {
+  if (!userId || !S.data) return;
+  const from = addDays(today(), -7), to = addDays(today(), 21);
+  const days = [...group.days.values()].filter((d) => d.day >= from && d.day <= to);
+  try { localStorage.setItem(CACHE, JSON.stringify({ id: userId, at: S.loadedAt, state: { ...S.data, loaded: group.loaded, days } })); } catch {}
+}
+function readCache() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE));
+    const age = Date.now() - c.at;
+    if (c.id !== userId || age < 0 || age > CACHE_DAYS * 864e5) return false; // чужие и слишком старые данные не показываем
+    applyState(c.state, c.at);
+    return true;
+  } catch { return false; }
+}
+
+const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+// refresh берёт свежие данные. Старые остаются на экране, пока новые не придут целиком.
+async function refresh(redraw = true) {
+  const d = await api('state'), at = Date.now();
+  if (S.tab === 'week' && group.day && !d.days.some((x) => x.day === monday(group.day))) {
+    d.days.push(...(await api(group.path + 'from=' + monday(group.day) + '&days=7')).days);
   }
-}
-const hasDays = (from, n) => Array.from({ length: n }, (_, i) => S.days.has(addDays(from, i))).every(Boolean);
-
-async function refresh() {
-  await loadState();
-  S.days.clear();
+  while (drag) await wait(150); // не выдёргиваем страницу из-под пальца
+  applyState(d, at);
   S.pages = {};
-  await render();
+  S.syncError = '';
+  saveCache();
+  if (redraw || !S.sub) await render(); else drawTabs();
+}
+
+// sync обновляет данные в фоне. Если не вышло, прошлые остаются с пометкой.
+let syncing = false;
+async function sync() {
+  if (syncing) return;
+  syncing = true;
+  document.body.classList.add('sync');
+  try { await refresh(false); } catch (e) {
+    S.syncError = e.message;
+    if (!S.sub && !drag) render();
+  } finally { syncing = false; document.body.classList.remove('sync'); }
 }
 
 // ---------- общие куски ----------
@@ -320,6 +368,22 @@ function deadlineRow(d, withDay) {
 const lessonMeta = (l) => [l.location, l.teacher].filter(Boolean).join(' · ');
 const kindOf = (b) => 'k-' + b.lessons[0].type;
 
+// ИКБО-10-24, ИКБО-12-24 → «ИКБО-10-24, 12-24»
+function groupsText(list) {
+  let last = '';
+  return list.map((g) => {
+    const i = g.indexOf('-'), head = g.slice(0, i), same = i > 0 && head === last;
+    last = head;
+    return same ? g.slice(i + 1) : g;
+  }).join(', ').replace(/-/g, '\u2011'); // неразрывный дефис: номер группы не рвётся на две строки
+}
+
+// Имена преподавателей: нажатие открывает их расписание.
+function teacherLinks(l) {
+  const names = (l.teacher || '').split(', ').filter((n) => n && !(S.sub === 'teacher' && n === S.arg.title));
+  return names.length > 0 && h('p.who', names.map((n) => h('button', { onclick: () => openTeacher(n) }, n)));
+}
+
 function dayTimeline(day) {
   const live = day.day === today(), t = now(), out = [];
   day.blocks.forEach((b, i) => {
@@ -330,7 +394,7 @@ function dayTimeline(day) {
       h('div.t.num', b.from, h('small', b.to)), h('div.rail'),
       h('div.b', b.lessons.map((l) => h('div.l.k-' + l.type,
         h('div.kind', cap(l.typeName || 'занятие'), h('span', b.pairs && ' · ' + nb(b.pairs), on && ' · идёт\u00a0сейчас')),
-        h('h3', l.title), l.location && h('p', l.location), l.teacher && h('p', l.teacher))))));
+        h('h3', l.title), l.location && h('p', l.location), l.groups && h('p', groupsText(l.groups)), teacherLinks(l))))));
   });
   return h('div.day', out);
 }
@@ -340,6 +404,7 @@ const empty = (title, text) => h('div.empty', h('b', title), text);
 
 function sdoWarning() {
   const d = S.data;
+  if (S.syncError) return h('div.warn', 'Данные получены ' + stamp(d.now) + '. ' + S.syncError + ' ', h('button', { onclick: sync }, 'Повторить'));
   if (!d.sdoDead) return null;
   return h('div.warn', 'Нет доступа к СДО, список может быть неполным.', d.checkedAt ? ' Обновлён ' + stamp(d.checkedAt) + '. ' : ' ',
     d.user.admin ? h('button', { onclick: () => openSub('access') }, 'Обновить доступ') : 'Владельцу бота нужно обновить доступ.');
@@ -350,7 +415,7 @@ function sdoWarning() {
 async function viewToday() {
   const k = today();
   await needDays(k, 8);
-  const day = S.days.get(k), dls = futureDeadlines();
+  const day = group.days.get(k), dls = futureDeadlines();
   return [
     h('header.head', h('div', h('h1', cap(dayName(k))), h('p', [day.week, S.data.group].filter(Boolean).join(' · '))),
       h('button.round', { 'aria-label': 'Оформление', onclick: () => openSub('look') }, icon('look'))),
@@ -367,7 +432,7 @@ async function viewToday() {
 
 function nowCard(k, day) {
   const t = now();
-  if (!S.schedLoaded) return h('div.now', h('p.what', 'Расписание ещё не загружено'), h('p.where', 'Бот скачает его при ближайшей проверке.'));
+  if (!group.loaded) return h('div.now', h('p.what', 'Расписание ещё не загружено'), h('p.where', 'Бот скачает его при ближайшей проверке.'));
   const card = (b, label, big, prog) => h('div.now.' + kindOf(b), h('p.k', label), h('p.big.num', big),
     b.lessons.map((l) => [h('p.what', l.title), h('p.where', [cap(l.typeName), l.location].filter(Boolean).join(' · '))]),
     prog != null && h('div.prog', { '--p': prog.toFixed(3) }, h('i')));
@@ -376,7 +441,7 @@ function nowCard(k, day) {
   const next = day.blocks.find((b) => b.start > t);
   if (next) return card(next, day.blocks[0] === next ? 'До первой пары' : 'До следующей пары', left(next.start - t + 59));
   for (let i = 1; i < 8; i++) {
-    const d = S.days.get(addDays(k, i));
+    const d = group.days.get(addDays(k, i));
     if (d && d.blocks.length) {
       return h('div.now', h('p.k', day.blocks.length ? 'Пары на сегодня закончились' : 'Сегодня пар нет'),
         h('p.big', i === 1 ? ['Завтра с ', h('span.num', d.blocks[0].from)] : [cap(WDF[wday(d.day)])]),
@@ -398,41 +463,43 @@ function sessionLine() {
 // ---------- экран «Расписание» ----------
 
 async function viewWeek() {
-  S.day ||= today();
-  const mon = monday(S.day), sun = addDays(mon, 6), k = today();
-  await needDays(mon, 7);
-  for (const n of [-7, 7]) needDays(addDays(mon, n), 7).catch(() => {}); // соседние недели — заранее, чтобы свайп не ждал
-  const days = weekDays(mon);
-  const due = new Set(futureDeadlines().map((d) => d.day));
+  const w = sched(), own = w === group;
+  w.day ||= today();
+  const mon = monday(w.day), sun = addDays(mon, 6), k = today();
+  await needDays(mon, 7, w);
+  for (const n of [-7, 7]) needDays(addDays(mon, n), 7, w).catch(() => {}); // соседние недели — заранее, чтобы свайп не ждал
+  const days = weekDays(w, mon);
+  const due = new Set(!own ? [] : futureDeadlines().map((d) => d.day));
   const range = mon.slice(0, 6) === sun.slice(0, 6) ? +mon.slice(6) + '–' + dm(sun) : dm(mon) + ' – ' + dm(sun);
   return [
     h('div.weeknav',
-      h('button.round', { 'aria-label': 'Предыдущая неделя', onclick: () => turnTo(addDays(S.day, -7)) }, icon('left')),
-      h('div', h('h1', range), h('p', days[0].week || S.data.group)),
-      h('button.round', { 'aria-label': 'Следующая неделя', onclick: () => turnTo(addDays(S.day, 7)) }, icon('right'))),
-    h('div.strip', S.mode === 'day' && h('span.ind', { '--i': days.findIndex((d) => d.day === S.day) }), days.map((d) => h('button' + (d.day === k ? '.today' : '') + (due.has(d.day) ? '.due' : '') + (d.day === S.day && S.mode === 'day' ? '.lit' : ''), {
-      'aria-pressed': String(d.day === S.day && S.mode === 'day'), onclick: () => turnTo(d.day, 'day'),
+      h('button.round', { 'aria-label': 'Предыдущая неделя', onclick: () => turnTo(addDays(w.day, -7)) }, icon('left')),
+      h('div', h('h1', range), h('p', days[0].week || (own ? S.data.group : ''))),
+      h('button.round', { 'aria-label': 'Следующая неделя', onclick: () => turnTo(addDays(w.day, 7)) }, icon('right'))),
+    h('div.strip', w.mode === 'day' && h('span.ind', { '--i': days.findIndex((d) => d.day === w.day) }), days.map((d) => h('button' + (d.day === k ? '.today' : '') + (due.has(d.day) ? '.due' : '') + (d.day === w.day && w.mode === 'day' ? '.lit' : ''), {
+      'aria-pressed': String(d.day === w.day && w.mode === 'day'), onclick: () => turnTo(d.day, 'day'),
       'aria-label': dayName(d.day) + ', ' + count(pairsTotal(d), 'пара', 'пары', 'пар') + (due.has(d.day) ? ', есть дедлайн' : ''),
     }, h('small', WD[wday(d.day)]), h('b.num', String(+d.day.slice(6))), h('span.dots', d.blocks.slice(0, 5).map((b) => h('i.' + kindOf(b))))))),
-    h('div.seg', [['day', 'День'], ['week', 'Вся неделя']].map(([m, t]) => h('button', { 'aria-pressed': String(S.mode === m), onclick: () => turnTo(S.day, m) }, t))),
-    !S.schedLoaded ? empty('Расписание ещё не загружено', 'Бот скачает его при ближайшей проверке.')
-      : h('div', { id: 'pager' }, paneFor(S.day)),
+    h('div.tools', h('div.seg', [['day', 'День'], ['week', 'Вся неделя']].map(([m, t]) => h('button', { 'aria-pressed': String(w.mode === m), onclick: () => turnTo(w.day, m) }, t))),
+      own && h('button.round', { 'aria-label': 'Поиск предмета или преподавателя', onclick: () => openSub('search') }, icon('search'))),
+    !w.loaded ? (own ? empty('Расписание ещё не загружено', 'Бот скачает его при ближайшей проверке.') : empty('Занятий нет', 'На сайте МИРЭА у преподавателя сейчас пустое расписание.'))
+      : h('div', { id: 'pager' }, paneFor(w.day)),
   ];
 }
 
-const weekDays = (mon) => Array.from({ length: 7 }, (_, i) => S.days.get(addDays(mon, i)));
+const weekDays = (w, mon) => Array.from({ length: 7 }, (_, i) => w.days.get(addDays(mon, i)));
 
 // Содержимое под полоской дней: выбранный день или вся его неделя.
 function paneFor(day) {
-  const mon = monday(day), ready = S.mode === 'week' ? hasDays(mon, 7) : S.days.has(day);
-  return h('div.pane', !ready ? h('p.boot', 'Загружаю…') : S.mode === 'week' ? weekList(weekDays(mon)) : dayBlock(S.days.get(day)));
+  const w = sched(), mon = monday(day), ready = w.mode === 'week' ? hasDays(mon, 7, w) : w.days.has(day);
+  return h('div.pane', !ready ? h('p.boot', 'Загружаю…') : w.mode === 'week' ? weekList(weekDays(w, mon)) : dayBlock(w.days.get(day)));
 }
 
 function dayBlock(d) {
-  const dls = futureDeadlines().filter((x) => x.day === d.day);
+  const own = sched() === group, dls = own ? futureDeadlines().filter((x) => x.day === d.day) : [];
   return [
     h('div.bar', h('h2', cap(dayName(d.day))), d.day !== today() ? h('button', { onclick: () => turnTo(today()) }, 'К сегодня') : h('span.note', 'сегодня')),
-    d.blocks.length ? dayTimeline(d) : h('div.panel.empty', h('b', 'Пар нет'), 'Можно отдыхать или закрывать дедлайны.'),
+    d.blocks.length ? dayTimeline(d) : h('div.panel.empty', h('b', 'Пар нет'), own ? 'Можно отдыхать или закрывать дедлайны.' : 'В этот день занятий нет.'),
     dls.length > 0 && h('section', h('h2.title.bar', 'Сдать в этот день'), h('div.list', dls.map((x) => deadlineRow(x)))),
   ];
 }
@@ -443,7 +510,7 @@ function weekList(days) {
   return [h('div.list', days.filter((d) => d.blocks.length || ![0, 6].includes(wday(d.day))).map((d) => h('button.wk', { onclick: () => turnTo(d.day, 'day') },
     h('div.d', cap(WDF[wday(d.day)]), h('span', dm(d.day) + (d.day === today() ? ', сегодня' : ''))),
     d.blocks.length ? d.blocks.map((b) => b.lessons.map((l) => h('div.r.k-' + l.type, h('span.num', b.from), h('i'),
-      h('span', l.type === 'control' && h('span.control', cap(l.typeName) + ': '), l.title, b.count > 1 && h('span.note', ', ' + nb(b.pairs))), h('em', l.location || '')))) : h('div.note', 'Пар нет')))),
+      h('span', l.type === 'control' && h('span.control', cap(l.typeName) + ': '), l.title, b.count > 1 && h('span.note', ', ' + nb(b.pairs)), l.groups && h('span.note.gs', groupsText(l.groups))), h('em', l.location || '')))) : h('div.note', 'Пар нет')))),
   h('p.empty', 'Всего ' + count(total, 'пара', 'пары', 'пар'))];
 }
 
@@ -480,6 +547,7 @@ function deadlineSheet(d) {
     h('ul.fuse-key', { 'aria-label': 'Напоминания в чате группы' }, items),
     h('p.note', 'По этим отметкам бот напоминает в чате группы.', S.data.quiet && ' Ночью (' + S.data.quiet + ') — только за 3 часа и за час.'),
     d.url && h('button.btn', { onclick: () => openLink(d.url) }, 'Открыть в СДО'),
+    d.n && S.data.user.editor && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
     d.n && S.data.user.editor && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
 }
 
@@ -493,27 +561,29 @@ function confirmDelete(d) {
     h('button.btn.plain', { onclick: closeSheet }, 'Оставить'));
 }
 
-function addSheet() {
+// Форма своего дедлайна: новый или правка существующего d.
+const addSheet = () => deadlineForm(null);
+function deadlineForm(d) {
   const k = today();
-  const date = h('input', { type: 'date', name: 'date', required: true, min: iso(k), value: iso(addDays(k, 1)) });
+  const date = h('input', { type: 'date', name: 'date', required: true, min: iso(k), value: iso(d ? d.day : addDays(k, 1)) });
   const names = new Set(S.data.deadlines.filter((d) => !d.n).map((d) => d.course));
-  for (const d of S.days.values()) for (const b of d.blocks) for (const l of b.lessons) names.add(l.title);
+  for (const x of group.days.values()) for (const b of x.blocks) for (const l of b.lessons) names.add(l.title);
   const quick = [['Завтра', 1], ['Через 3 дня', 3], ['Через неделю', 7]];
   openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
     act(e.currentTarget.querySelector('.btn'), async () => {
-      const d = await api('deadlines', Object.fromEntries(f));
-      closeSheet(); toast('Добавлено: ' + dm(d.day) + ', ' + d.clock, 'success'); await refresh();
+      const r = await api('deadlines' + (d ? '/' + d.n : ''), Object.fromEntries(f));
+      closeSheet(); toast((d ? 'Сохранено: ' : 'Добавлено: ') + dm(r.day) + ', ' + r.clock, 'success'); await refresh();
     });
   } },
-  h('h2', { id: 'sheet-title' }, 'Свой дедлайн'), h('p.sub', 'Для того, чего нет в СДО. Его увидит вся группа.'),
-  h('label.field', h('span', 'Что сделать'), h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Реферат по оптике', autocomplete: 'off' })),
-  h('label.field', h('span', 'Предмет, если нужен'), h('input', { name: 'course', maxlength: 40, list: 'courses', placeholder: 'Физика', autocomplete: 'off' })),
+  h('h2', { id: 'sheet-title' }, d ? 'Изменить дедлайн' : 'Свой дедлайн'), h('p.sub', d ? 'Бот напишет об изменении в чат группы.' : 'Для того, чего нет в СДО. Его увидит вся группа.'),
+  h('label.field', h('span', 'Что сделать'), h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Реферат по оптике', value: d && d.name, autocomplete: 'off' })),
+  h('label.field', h('span', 'Предмет, если нужен'), h('input', { name: 'course', maxlength: 40, list: 'courses', placeholder: 'Физика', value: d && d.course !== 'Своё' && d.course, autocomplete: 'off' })),
   h('datalist', { id: 'courses' }, [...names].filter((n) => n.length <= 40).sort().map((n) => h('option', { value: n }))),
-  h('div.two', h('label.field', h('span', 'Дата'), date), h('label.field', h('span', 'Время'), h('input', { type: 'time', name: 'clock', required: true, value: '23:59' }))),
+  h('div.two', h('label.field', h('span', 'Дата'), date), h('label.field', h('span', 'Время'), h('input', { type: 'time', name: 'clock', required: true, value: d ? d.clock : '23:59' }))),
   h('div.quick', quick.map(([t, n]) => h('button', { type: 'button', onclick: () => { date.value = iso(addDays(k, n)); buzz(); } }, t))),
-  h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Добавить')));
+  h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, d ? 'Сохранить' : 'Добавить')));
 }
 
 // ---------- экран «Сессия» ----------
@@ -533,6 +603,9 @@ function viewExam() {
 // ---------- экран «Ещё» ----------
 
 const PAGES = {
+  search: ['Поиск', 'Предметы и расписание преподавателей', pageSearch],
+  subject: ['Предмет', '', pageSubject],
+  teacher: ['Преподаватель', '', pageTeacher],
   look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
   own: ['Свои дедлайны', 'Чего нет в СДО', pageOwn],
@@ -548,11 +621,10 @@ const PAGES = {
 const pageRow = (id) => h('button.row', { onclick: () => openSub(id) }, h('span', PAGES[id][0], h('small', PAGES[id][1])), icon('right', 18));
 
 function viewMore() {
-  if (S.sub) return subPage();
   const u = S.data.user;
   return [
     h('header.head', h('h1', 'Ещё')),
-    h('div.list', ['look', 'feed', 'own', 'about'].map(pageRow)),
+    h('div.list', ['search', 'look', 'feed', 'own', 'about'].map(pageRow)),
     u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
@@ -574,7 +646,7 @@ async function copy(text) {
 
 async function subPage() {
   const [title, , build] = PAGES[S.sub];
-  return [h('button.back', { onclick: goBack }, icon('left', 18), 'Ещё'), h('header.head', h('h1', title)), await build()];
+  return [backButton(), h('header.head', h('h1', (S.arg && S.arg.title) || title)), await build()];
 }
 
 // page берёт ответ раздела из памяти или загружает его.
@@ -585,6 +657,69 @@ async function pageFeed() {
   const { items } = await page('feed');
   if (!items.length) return empty('Пока пусто', 'Здесь появятся новые задания, переносы и изменения расписания.');
   return h('div.list', items.map((i) => h('article.post', h('time', stamp(i.at) + (S.data.user.admin ? (i.admin ? ' · тебе в личку' : ' · в группу') : '')), rich(i.html))));
+}
+
+// ---------- поиск ----------
+
+const enc = encodeURIComponent;
+const plain = (t) => t.toLowerCase().replace(/ё/g, 'е');
+const openTeacher = (name, id) => openSub('teacher', newSched('', { title: name, id, mode: 'week' }));
+const teacherRow = (name, id) => h('button.row', { onclick: () => openTeacher(name, id) }, h('span', name), icon('right', 18));
+
+async function pageSearch() {
+  const a = (S.arg ||= { q: '' }), { subjects } = await page('subjects');
+  const ours = [...new Set(subjects.flatMap((s) => s.teachers))].sort((x, y) => x.localeCompare(y, 'ru'));
+  const local = h('div'), far = h('div');
+  let timer, no = 0;
+  const section = (title, rows) => rows.length > 0 && h('section', h('h2.title.bar', title), h('div.list', rows));
+  const draw = () => {
+    const words = plain(a.q).split(/\s+/).filter(Boolean), fits = (t) => words.every((w) => plain(t).includes(w));
+    const subj = subjects.filter((s) => fits(s.title)), names = ours.filter(fits);
+    local.replaceChildren(...[
+      section(words.length ? 'Предметы' : 'Предметы группы', subj.map((s) => h('button.row', { onclick: () => openSub('subject', { title: s.title, teachers: s.teachers }) },
+        h('span', s.title, h('small', cap(rel(s.next.day)) + ' в ' + s.next.from + (s.next.location ? ' · ' + s.next.location : ''))), icon('right', 18)))),
+      section('Преподаватели группы', names.map((n) => teacherRow(n))),
+    ].filter(Boolean));
+    // Остальных преподавателей ищет сайт МИРЭА: спрашиваем, когда человек перестал печатать.
+    clearTimeout(timer);
+    const mine = ++no, q = a.q.trim(), nothing = !subj.length && !names.length;
+    if (q.length < 3) { far.replaceChildren(nothing ? empty('Ничего не нашлось', 'Чтобы искать среди всех преподавателей, введи хотя бы три буквы фамилии.') : ''); return; }
+    far.replaceChildren(h('p.boot', 'Ищу преподавателей…'));
+    timer = setTimeout(async () => {
+      let out;
+      try {
+        const rest = (await page('teachers?q=' + enc(q))).teachers.filter((t) => !names.includes(t.name));
+        out = section(names.length ? 'Другие преподаватели' : 'Преподаватели', rest.map((t) => teacherRow(t.name, t.id))) || (nothing ? empty('Ничего не нашлось', 'Проверь, как пишется предмет или фамилия.') : '');
+      } catch (e) { out = h('p.err', { role: 'alert' }, e.message); }
+      if (mine === no) far.replaceChildren(out);
+    }, 350);
+  };
+  draw();
+  return [h('label.field.find', icon('search', 20), h('input', { type: 'search', 'aria-label': 'Предмет или преподаватель', placeholder: 'Предмет или преподаватель', value: a.q, maxlength: 100, autocomplete: 'off', enterkeyhint: 'search',
+    oninput: (e) => { a.q = e.target.value; draw(); }, onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } })), local, far];
+}
+
+async function pageSubject() {
+  const { title, teachers } = S.arg, { days } = await page('subject?title=' + enc(title));
+  const open = (day) => { group.day = day; group.mode = 'day'; S.tab = 'week'; S.sub = S.arg = null; S.stack = []; buzz(); show(); };
+  return [
+    days.length ? h('section', h('h2.title.bar', 'Ближайшие занятия'), h('div.list', days.map((d) => h('button.wk', { onclick: () => open(d.day) },
+      h('div.d', cap(dayName(d.day)), h('span', rel(d.day))),
+      d.blocks.map((b) => b.lessons.map((l) => h('div.r.k-' + l.type, h('span.num', b.from), h('i'),
+        h('span', h(l.type === 'control' ? 'span.control' : 'span', cap(l.typeName || 'занятие')), b.count > 1 && h('span.note', ', ' + nb(b.pairs))), h('em', l.location || '')))))))) : empty('Занятий больше нет', 'В расписании группы этот предмет закончился.'),
+    teachers.length > 0 && h('section', h('h2.title.bar', teachers.length > 1 ? 'Преподаватели' : 'Преподаватель'), h('div.list', teachers.map((n) => teacherRow(n)))),
+  ];
+}
+
+async function pageTeacher() {
+  const w = S.arg;
+  if (!w.id) { // открыли по имени из пары — узнаём номер на сайте
+    const t = (await page('teachers?q=' + enc(w.title))).teachers.find((x) => plain(x.name) === plain(w.title));
+    if (!t) return empty('Не нашёл расписание', 'На сайте МИРЭА нет преподавателя с таким именем.');
+    w.id = t.id;
+  }
+  w.path = 'teacher/' + w.id + '?';
+  return viewWeek();
 }
 
 function pageOwn() {
@@ -651,7 +786,7 @@ function pageAccess() {
       input.value = ''; // cookie не должна оставаться на экране
       const r = await api(path, { value });
       toast(rich(r.html).textContent, 'success');
-      await loadState(); S.pages = {};
+      await refresh(false);
     });
   } }, h('label.field', h('span', label), h('input', { type: 'password', name: 'value', required: true, autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' })), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, button));
   const li = (...x) => h('li', ...x), code = (t) => h('code', t);
@@ -746,9 +881,9 @@ function drawTabs() {
 
 // show открывает другой экран: сверху и с появлением. Обычный render обновляет текущий на месте.
 let enterTimer;
-async function show() {
+async function show(y = 0) {
   await render();
-  scrollTo(0, 0);
+  scrollTo(0, y);
   const v = $('#view');
   v.classList.remove('enter');
   void v.offsetWidth; // перезапуск анимации
@@ -759,12 +894,25 @@ async function show() {
 
 function go(tab) {
   buzz();
-  if (tab === 'week' && S.tab === 'week') { S.day = today(); S.mode = 'day'; }
-  S.tab = tab; S.sub = null;
+  if (tab === 'week' && S.tab === 'week' && !S.sub) { group.day = today(); group.mode = 'day'; }
+  S.tab = tab; S.sub = null; S.arg = null; S.stack = [];
   show();
 }
-function openSub(id) { S.tab = 'more'; S.sub = id; show(); }
-function goBack() { if ($('#sheet').open) closeSheet(); else { S.sub = null; show(); } }
+function openSub(id, arg = null) {
+  S.stack.push({ sub: S.sub, arg: S.arg, y: scrollY });
+  S.sub = id; S.arg = arg;
+  show();
+}
+function goBack() {
+  if ($('#sheet').open) { closeSheet(); return; }
+  const from = S.stack.pop() || { sub: null, arg: null, y: 0 };
+  S.sub = from.sub; S.arg = from.arg;
+  show(from.y);
+}
+function backButton() {
+  const from = S.stack[S.stack.length - 1];
+  return h('button.back', { onclick: goBack }, icon('left', 18), from && from.sub ? PAGES[from.sub][0] : TABS.find((t) => t[0] === S.tab)[1]);
+}
 function syncBack() {
   if (!atLeast('6.1')) return;
   document.body.classList.add('native-back');
@@ -777,10 +925,10 @@ async function render() {
   drawTabs();
   syncBack();
   // Долгую загрузку показываем, а мгновенный экран не мигает.
-  const slow = setTimeout(() => { if (no === renderNo) view.replaceChildren(S.sub ? h('button.back', { onclick: goBack }, icon('left', 18), 'Ещё') : '', h('p.boot', 'Загружаю…')); }, 250);
+  const slow = setTimeout(() => { if (no === renderNo) view.replaceChildren(S.sub ? backButton() : '', h('p.boot', 'Загружаю…')); }, 250);
   let kids;
-  try { kids = await TABS.find((t) => t[0] === S.tab)[2](); } catch (e) {
-    kids = [S.sub && h('button.back', { onclick: goBack }, icon('left', 18), 'Ещё'), h('div.empty', h('b', 'Не получилось загрузить'), e.message), h('button.btn.plain', { onclick: render }, 'Попробовать ещё раз')];
+  try { kids = await (S.sub ? subPage() : TABS.find((t) => t[0] === S.tab)[2]()); } catch (e) {
+    kids = [S.sub && backButton(), h('div.empty', h('b', 'Не получилось загрузить'), e.message), h('button.btn.plain', { onclick: render }, 'Попробовать ещё раз')];
   }
   clearTimeout(slow);
   if (no !== renderNo) return; // пока грузили, открыли другой экран
@@ -801,15 +949,16 @@ const animate = (el, frames, ms = 320) => el.animate(frames, { duration: ms, eas
 
 // turnTo открывает другой день, неделю или режим. Старая страница уезжает, новая приезжает с той же скоростью.
 // Прозрачность страниц не трогаем: внутри прозрачного блока размытие стекла отключается и карточки мигают.
-async function turnTo(day, mode = S.mode) {
-  const wasDay = S.day, wasMode = S.mode, old = $('#pager')?.firstElementChild;
+async function turnTo(day, mode = sched().mode) {
+  const w = sched();
+  const wasDay = w.day, wasMode = w.mode, old = $('#pager')?.firstElementChild;
   const x = old ? new DOMMatrix(getComputedStyle(old).transform).m41 : 0; // страницу могли уже сдвинуть пальцем
   const height = old ? old.offsetHeight : 0, wasInd = $('.strip .ind')?.style.getPropertyValue('--i');
   buzz();
-  S.day = day; S.mode = mode;
+  w.day = day; w.mode = mode;
   await render();
   const pager = $('#pager'), pane = pager?.firstElementChild;
-  if (!pane || S.day !== day || S.mode !== mode) return; // пока грузили, выбрали другое
+  if (!pane || sched() !== w || w.day !== day || w.mode !== mode) return; // пока грузили, выбрали другое
   if (scrollY > 0) scrollTo({ top: 0, behavior: moves() ? 'smooth' : 'auto' });
   if (!moves() || !old || old === pane) return;
 
@@ -856,7 +1005,7 @@ function dragMove(dx) {
   if (dir !== drag.dir) {
     drag.next?.remove();
     drag.dir = dir;
-    drag.next = paneFor(addDays(S.day, dir * (S.mode === 'week' ? 7 : 1)));
+    drag.next = paneFor(addDays(sched().day, dir * (sched().mode === 'week' ? 7 : 1)));
     drag.next.classList.add('gone');
     drag.next.inert = true;
     drag.pager.append(drag.next);
@@ -875,7 +1024,7 @@ function dragEnd(commit) {
   if (!d || !d.on) return;
   const dir = d.dx < 0 ? 1 : -1;
   if (commit && (Math.abs(d.dx) > d.step * 0.3 || (Math.abs(d.dx) > 24 && d.speed * -dir > 0.35))) {
-    turnTo(addDays(S.day, dir * (S.mode === 'week' ? 7 : 1)));
+    turnTo(addDays(sched().day, dir * (sched().mode === 'week' ? 7 : 1)));
     return;
   }
   if (!d.next) return;
@@ -926,26 +1075,25 @@ $('#sheet').addEventListener('click', (e) => { if (e.target === e.currentTarget 
 $('#sheet').addEventListener('close', () => { document.body.append($('#toast')); syncBack(); });
 
 // Раз в полминуты обновляем «осталось», раз в 5 минут и при возвращении — данные.
-async function tick() {
+async function tick(maxAge = 5 * 60e3) {
   if (document.hidden || !S.data || $('#sheet').open || S.sub || drag) return;
-  if (Date.now() - S.loadedAt > 5 * 60e3) { try { await refresh(); } catch {} return; }
+  if (Date.now() - S.loadedAt > maxAge) { sync(); return; }
   if (S.tab !== 'more') render();
 }
-setInterval(tick, 30e3);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.data && Date.now() - S.loadedAt > 60e3) { S.loadedAt = 0; tick(); } });
+setInterval(() => tick(), 30e3);
+document.addEventListener('visibilitychange', () => tick(60e3));
 
 async function start() {
   if (!initData) {
     $('#view').replaceChildren(empty('Открой приложение в Telegram', 'Напиши боту /app в личку и нажми кнопку.'));
     return;
   }
-  try { await loadState(); } catch (e) {
-    $('#view').replaceChildren(h('div.empty', h('b', 'Не получилось открыть'), e.message), h('button.btn.plain', { onclick: start }, 'Попробовать ещё раз'));
-    return;
-  }
   const p = launch.get('tgWebAppStartParam') || '';
   if (TABS.some((t) => t[0] === p)) S.tab = p;
-  render();
+  if (readCache()) { render(); sync(); return; }
+  try { await refresh(); } catch (e) {
+    $('#view').replaceChildren(h('div.empty', h('b', 'Не получилось открыть'), e.message), h('button.btn.plain', { onclick: start }, 'Попробовать ещё раз'));
+  }
 }
 
 try { tgTheme = JSON.parse(launch.get('tgWebAppThemeParams') || '{}') || {}; } catch {}

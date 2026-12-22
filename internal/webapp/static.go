@@ -47,13 +47,18 @@ func Static() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		// Адрес с текущей версией меняется при каждом обновлении, поэтому такой файл можно не перепроверять.
+		cache := "no-cache"
+		if r.URL.Query().Get("v") == version {
+			cache = "public, max-age=31536000, immutable"
+		}
 		switch r.URL.Path {
 		case "/":
 			serve(w, r, index, "text/html; charset=utf-8", "no-cache")
 		case "/app.css":
-			serve(w, r, css, "text/css; charset=utf-8", "no-cache")
+			serve(w, r, css, "text/css; charset=utf-8", cache)
 		case "/app.js":
-			serve(w, r, js, "text/javascript; charset=utf-8", "no-cache")
+			serve(w, r, js, "text/javascript; charset=utf-8", cache)
 		default:
 			http.NotFound(w, r)
 		}

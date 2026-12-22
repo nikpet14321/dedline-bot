@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,7 +115,8 @@ func (b block) count() int {
 }
 
 func sameLesson(a, b storage.Lesson) bool {
-	return a.Summary == b.Summary && a.Location == b.Location && a.Teacher == b.Teacher
+	return a.Summary == b.Summary && a.Location == b.Location && a.Teacher == b.Teacher &&
+		slices.Equal(a.Groups, b.Groups)
 }
 
 // buildBlocks группирует пары дня: одно время → один блок, одинаковые пары подряд → один блок.
