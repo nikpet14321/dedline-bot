@@ -20,18 +20,81 @@ let tg = null; // window.Telegram.WebApp, когда загрузится
 const atLeast = (v) => !!tg && tg.isVersionAtLeast(v);
 const buzz = (kind) => { if (atLeast('6.1')) kind ? tg.HapticFeedback.notificationOccurred(kind) : tg.HapticFeedback.selectionChanged(); };
 
-function applyTheme(params) {
-  const root = document.documentElement;
-  for (const [k, v] of Object.entries(params || {})) {
-    if (/^#[0-9a-f]{3,8}$/i.test(v)) root.style.setProperty('--tg-' + k.replace(/_/g, '-'), v);
-  }
+// ---------- оформление: хранится на этом устройстве ----------
+
+const PRESETS = {
+  glass: ['Стекло', { glass: 60, blur: 20, glow: 80 }],
+  light: ['Лёгкое', { glass: 30, blur: 12, glow: 45 }],
+  flat: ['Без эффектов', { glass: 0, blur: 0, glow: 0 }],
+};
+// На белой надписи поверх этих цветов хватает контраста в обеих темах.
+const COLORS = { blue: ['Синий', '#2b67d1'], teal: ['Бирюзовый', '#0b7a77'], green: ['Зелёный', '#1a7a43'], amber: ['Янтарный', '#9c5700'], berry: ['Малиновый', '#b92f66'], graphite: ['Графитовый', '#56606e'] };
+
+// Слабым телефонам (Telegram сообщает класс в User-Agent) и тем, кто просил меньше прозрачности, — без эффектов.
+const calmDevice = /Telegram-Android\/[^)]*;\s*LOW\)/i.test(navigator.userAgent) || matchMedia('(prefers-reduced-transparency: reduce)').matches;
+const LOOK_DEFAULT = { theme: 'auto', color: 'tg', round: 26, motion: true, ...PRESETS[calmDevice ? 'flat' : 'glass'][1] };
+const LOOK_RANGE = { glass: [0, 100], blur: [0, 40], glow: [0, 100], round: [8, 36] };
+
+const look = { ...LOOK_DEFAULT };
+try {
+  const saved = JSON.parse(localStorage.getItem('look') || '{}');
+  for (const [k, [min, max]] of Object.entries(LOOK_RANGE)) if (Number.isFinite(saved[k])) look[k] = Math.min(max, Math.max(min, saved[k]));
+  if (['auto', 'light', 'dark'].includes(saved.theme)) look.theme = saved.theme;
+  if (saved.color in COLORS) look.color = saved.color;
+  if (typeof saved.motion === 'boolean') look.motion = saved.motion;
+} catch {}
+const saveLook = () => { try { localStorage.setItem('look', JSON.stringify(look)); } catch {} };
+
+let tgTheme = {};
+
+const rgbOf = (hex) => { const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(hex || ''); return m && m.slice(1).map((x) => parseInt(x, 16)); };
+
+// Пятно подсветки: цвет со сдвигом по кругу и заданной светлотой. Светлота зависит от темы, иначе на ярком пятне не прочитать текст.
+function spot(hex, deg, light) {
+  const [r, g, b] = rgbOf(hex).map((x) => x / 255), max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min, l = (max + min) / 2;
+  let hue = !d ? 0 : max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  const sat = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
+  return `hsl(${Math.round(hue * 60 + deg + 360) % 360} ${Math.round(sat * 100)}% ${light}%)`;
+}
+
+function applyLook() {
+  const root = document.documentElement, set = (k, v) => (v == null ? root.style.removeProperty(k) : root.style.setProperty(k, v));
+  const own = look.theme !== 'auto';
+  for (const [k, v] of Object.entries(tgTheme)) set('--tg-' + k.replace(/_/g, '-'), !own && rgbOf(v) ? v : null);
+
   let dark = matchMedia('(prefers-color-scheme: dark)').matches;
-  const bg = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec((params || {}).bg_color || '');
-  if (bg) {
-    const [r, g, b] = bg.slice(1).map((x) => parseInt(x, 16));
-    dark = r * 0.299 + g * 0.587 + b * 0.114 < 128;
-  }
+  const bg = rgbOf(tgTheme.bg_color);
+  if (bg) dark = bg[0] * 0.299 + bg[1] * 0.587 + bg[2] * 0.114 < 128;
+  if (own) dark = look.theme === 'dark';
   root.dataset.theme = dark ? 'dark' : 'light';
+
+  const picked = look.color !== 'tg' && COLORS[look.color][1];
+  set('--act', picked || null);
+  set('--on-act', picked ? '#ffffff' : null);
+  set('--link', picked ? `color-mix(in srgb, ${picked} ${dark ? '42%, white' : '80%, black'})` : null);
+  const base = picked || (!own && rgbOf(tgTheme.button_color) ? tgTheme.button_color.slice(0, 7) : '#2b6fd6');
+  [0, -52, 38].forEach((deg, i) => set('--g' + (i + 1), spot(base, deg, dark ? 18 : 85)));
+
+  const solid = 100 - look.glass * 0.7; // даже на максимуме карточка немного видна, иначе текст не прочитать
+  set('--alpha', solid + '%');
+  set('--alpha-bar', Math.max(solid, 100 - look.glass * 0.5) + '%');
+  set('--alpha-sheet', Math.max(solid, 100 - look.glass * 0.28) + '%');
+  set('--blur', look.blur + 'px');
+  set('--glow', (look.glow / 100).toFixed(3));
+  set('--r', look.round + 'px');
+  root.dataset.blur = look.blur && look.glass ? 'on' : 'off';
+  root.toggleAttribute('data-flat', !look.glass);
+  root.toggleAttribute('data-still', !look.motion);
+
+  if (atLeast('6.1')) {
+    const page = own ? (dark ? '#0c1015' : '#e9edf3') : 'secondary_bg_color';
+    const mark = page + (tgTheme.secondary_bg_color || '');
+    if (mark !== applyLook.sent) { // ползунки зовут applyLook часто, а Telegram дёргаем только при смене цвета
+      applyLook.sent = mark;
+      if (!own || atLeast('6.9')) tg.setHeaderColor(page);
+      tg.setBackgroundColor(page);
+    }
+  }
 }
 
 function sdkReady() {
@@ -41,11 +104,10 @@ function sdkReady() {
   tg.ready();
   tg.expand();
   if (tg.initData) initData = tg.initData;
-  if (Object.keys(tg.themeParams || {}).length) applyTheme(tg.themeParams);
-  tg.onEvent('themeChanged', () => applyTheme(tg.themeParams));
+  if (Object.keys(tg.themeParams || {}).length) tgTheme = tg.themeParams;
+  applyLook();
+  tg.onEvent('themeChanged', () => { tgTheme = tg.themeParams; applyLook(); });
   if (atLeast('6.1')) {
-    tg.setHeaderColor('secondary_bg_color');
-    tg.setBackgroundColor('secondary_bg_color');
     tg.BackButton.onClick(goBack);
     syncBack();
   }
@@ -82,6 +144,8 @@ const ICONS = {
   due: 'M5 21V4M5 5h12l-2 4 2 4H5',
   exam: 'M2 9l10-5 10 5-10 5zM6 11v5c3 3 9 3 12 0v-5',
   more: 'M4 7h16M4 12h16M4 17h16',
+  look: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
   left: 'M15 5l-7 7 7 7',
   right: 'M9 5l7 7-7 7',
 };
@@ -260,7 +324,7 @@ function dayTimeline(day) {
   const live = day.day === today(), t = now(), out = [];
   day.blocks.forEach((b, i) => {
     const prev = day.blocks[i - 1];
-    if (prev && b.start - prev.end >= 3600) out.push(h('div.hole', h('span'), h('span.rail'), h('span', 'Окно ' + left(b.start - prev.end))));
+    if (prev && b.start - prev.end >= 3600) out.push(h('div.hole', h('span'), h('span'), h('span', 'Окно ' + left(b.start - prev.end))));
     const on = live && t >= b.start && t < b.end;
     out.push(h('div.pair.' + kindOf(b) + (on ? '.on' : live && t >= b.end ? '.past' : ''),
       h('div.t.num', b.from, h('small', b.to)), h('div.rail'),
@@ -288,7 +352,8 @@ async function viewToday() {
   await needDays(k, 8);
   const day = S.days.get(k), dls = futureDeadlines();
   return [
-    h('header.head', h('div', h('h1', cap(dayName(k))), h('p', [day.week, S.data.group].filter(Boolean).join(' · ')))),
+    h('header.head', h('div', h('h1', cap(dayName(k))), h('p', [day.week, S.data.group].filter(Boolean).join(' · '))),
+      h('button.round', { 'aria-label': 'Оформление', onclick: () => openSub('look') }, icon('look'))),
     nowCard(k, day),
     sdoWarning() && h('section', sdoWarning()),
     day.blocks.length > 0 && h('section',
@@ -336,38 +401,46 @@ async function viewWeek() {
   S.day ||= today();
   const mon = monday(S.day), sun = addDays(mon, 6), k = today();
   await needDays(mon, 7);
-  const days = Array.from({ length: 7 }, (_, i) => S.days.get(addDays(mon, i)));
+  for (const n of [-7, 7]) needDays(addDays(mon, n), 7).catch(() => {}); // соседние недели — заранее, чтобы свайп не ждал
+  const days = weekDays(mon);
   const due = new Set(futureDeadlines().map((d) => d.day));
   const range = mon.slice(0, 6) === sun.slice(0, 6) ? +mon.slice(6) + '–' + dm(sun) : dm(mon) + ' – ' + dm(sun);
-  const pick = (d, mode) => { buzz(); S.day = d; if (mode) S.mode = mode; render(); };
-  const sel = S.days.get(S.day);
   return [
     h('div.weeknav',
-      h('button', { 'aria-label': 'Предыдущая неделя', onclick: () => pick(addDays(S.day, -7)) }, icon('left')),
+      h('button.round', { 'aria-label': 'Предыдущая неделя', onclick: () => turnTo(addDays(S.day, -7)) }, icon('left')),
       h('div', h('h1', range), h('p', days[0].week || S.data.group)),
-      h('button', { 'aria-label': 'Следующая неделя', onclick: () => pick(addDays(S.day, 7)) }, icon('right'))),
-    h('div.strip', days.map((d) => h('button' + (d.day === k ? '.today' : '') + (due.has(d.day) ? '.due' : ''), {
-      'aria-pressed': String(d.day === S.day && S.mode === 'day'), onclick: () => pick(d.day, 'day'),
+      h('button.round', { 'aria-label': 'Следующая неделя', onclick: () => turnTo(addDays(S.day, 7)) }, icon('right'))),
+    h('div.strip', S.mode === 'day' && h('span.ind', { '--i': days.findIndex((d) => d.day === S.day) }), days.map((d) => h('button' + (d.day === k ? '.today' : '') + (due.has(d.day) ? '.due' : '') + (d.day === S.day && S.mode === 'day' ? '.lit' : ''), {
+      'aria-pressed': String(d.day === S.day && S.mode === 'day'), onclick: () => turnTo(d.day, 'day'),
       'aria-label': dayName(d.day) + ', ' + count(pairsTotal(d), 'пара', 'пары', 'пар') + (due.has(d.day) ? ', есть дедлайн' : ''),
     }, h('small', WD[wday(d.day)]), h('b.num', String(+d.day.slice(6))), h('span.dots', d.blocks.slice(0, 5).map((b) => h('i.' + kindOf(b))))))),
-    h('div.seg', [['day', 'День'], ['week', 'Вся неделя']].map(([m, t]) => h('button', { 'aria-pressed': String(S.mode === m), onclick: () => pick(S.day, m) }, t))),
+    h('div.seg', [['day', 'День'], ['week', 'Вся неделя']].map(([m, t]) => h('button', { 'aria-pressed': String(S.mode === m), onclick: () => turnTo(S.day, m) }, t))),
     !S.schedLoaded ? empty('Расписание ещё не загружено', 'Бот скачает его при ближайшей проверке.')
-      : S.mode === 'week' ? weekList(days, pick) : dayBlock(sel, pick),
+      : h('div', { id: 'pager' }, paneFor(S.day)),
   ];
 }
 
-function dayBlock(d, pick) {
-  const dls = futureDeadlines().filter((x) => x.day === d.day);
-  return h('div', { id: 'swipe' },
-    h('div.bar', h('h2', cap(dayName(d.day))), d.day !== today() ? h('button', { onclick: () => pick(today()) }, 'К сегодня') : h('span.note', 'сегодня')),
-    d.blocks.length ? dayTimeline(d) : h('div.panel.empty', h('b', 'Пар нет'), 'Можно отдыхать или закрывать дедлайны.'),
-    dls.length > 0 && h('section', h('h2.title.bar', 'Сдать в этот день'), h('div.list', dls.map((x) => deadlineRow(x)))));
+const weekDays = (mon) => Array.from({ length: 7 }, (_, i) => S.days.get(addDays(mon, i)));
+
+// Содержимое под полоской дней: выбранный день или вся его неделя.
+function paneFor(day) {
+  const mon = monday(day), ready = S.mode === 'week' ? hasDays(mon, 7) : S.days.has(day);
+  return h('div.pane', !ready ? h('p.boot', 'Загружаю…') : S.mode === 'week' ? weekList(weekDays(mon)) : dayBlock(S.days.get(day)));
 }
 
-function weekList(days, pick) {
+function dayBlock(d) {
+  const dls = futureDeadlines().filter((x) => x.day === d.day);
+  return [
+    h('div.bar', h('h2', cap(dayName(d.day))), d.day !== today() ? h('button', { onclick: () => turnTo(today()) }, 'К сегодня') : h('span.note', 'сегодня')),
+    d.blocks.length ? dayTimeline(d) : h('div.panel.empty', h('b', 'Пар нет'), 'Можно отдыхать или закрывать дедлайны.'),
+    dls.length > 0 && h('section', h('h2.title.bar', 'Сдать в этот день'), h('div.list', dls.map((x) => deadlineRow(x)))),
+  ];
+}
+
+function weekList(days) {
   const total = days.reduce((n, d) => n + pairsTotal(d), 0);
   if (!total) return empty('На этой неделе пар нет', '');
-  return [h('div.list', days.filter((d) => d.blocks.length || ![0, 6].includes(wday(d.day))).map((d) => h('button.wk', { onclick: () => pick(d.day, 'day') },
+  return [h('div.list', days.filter((d) => d.blocks.length || ![0, 6].includes(wday(d.day))).map((d) => h('button.wk', { onclick: () => turnTo(d.day, 'day') },
     h('div.d', cap(WDF[wday(d.day)]), h('span', dm(d.day) + (d.day === today() ? ', сегодня' : ''))),
     d.blocks.length ? d.blocks.map((b) => b.lessons.map((l) => h('div.r.k-' + l.type, h('span.num', b.from), h('i'),
       h('span', l.type === 'control' && h('span.control', cap(l.typeName) + ': '), l.title, b.count > 1 && h('span.note', ', ' + nb(b.pairs))), h('em', l.location || '')))) : h('div.note', 'Пар нет')))),
@@ -460,6 +533,7 @@ function viewExam() {
 // ---------- экран «Ещё» ----------
 
 const PAGES = {
+  look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
   own: ['Свои дедлайны', 'Чего нет в СДО', pageOwn],
   about: ['О боте', 'Напоминания и команды', pageAbout],
@@ -478,7 +552,7 @@ function viewMore() {
   const u = S.data.user;
   return [
     h('header.head', h('h1', 'Ещё')),
-    h('div.list', ['feed', 'own', 'about'].map(pageRow)),
+    h('div.list', ['look', 'feed', 'own', 'about'].map(pageRow)),
     u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
@@ -593,6 +667,40 @@ function pageAccess() {
       form('cookie', 'Значение MoodleSession', 'Обновить сессию')))];
 }
 
+function pageLook() {
+  const changed = () => { applyLook(); saveLook(); };
+  const again = () => { changed(); buzz(); render(); };
+  const slider = (key, title, hint, text) => {
+    const [min, max] = LOOK_RANGE[key], out = h('output.num', text(look[key]));
+    const show = (el) => { el.style.setProperty('--v', ((el.value - min) / (max - min)) * 100 + '%'); el.setAttribute('aria-valuetext', text(+el.value)); };
+    const input = h('input', { type: 'range', min, max, step: 1, value: look[key],
+      oninput: (e) => { look[key] = +e.target.value; out.textContent = text(look[key]); show(e.target); changed(); marks(); } });
+    show(input);
+    return h('label.slide', h('span', title, out), h('small', hint), input);
+  };
+  const same = (p) => Object.entries(p).every(([k, v]) => look[k] === v);
+  const presets = Object.values(PRESETS).map(([t, p]) => [h('button', { onclick: () => { Object.assign(look, p); again(); } }, t), p]);
+  const marks = () => presets.forEach(([b, p]) => b.setAttribute('aria-pressed', String(same(p))));
+  marks();
+  const percent = (v) => v + '%', px = (v) => (v ? v + ' px' : 'нет');
+  const swatch = (id, title, color) => h('button.sw', { 'aria-label': title, 'aria-pressed': String(look.color === id), '--c': color, onclick: () => { look.color = id; again(); } }, look.color === id && icon('check', 20));
+  const t = now(), sample = S.data.deadlines[0] || { name: 'Пример задания', course: 'Физика', time: t + 20 * 3600, day: keyOf(t + 20 * 3600), clock: clockOf(t + 20 * 3600) };
+  return [
+    h('div.list', { inert: true, 'aria-hidden': 'true' }, deadlineRow(sample, true)),
+    h('section', h('h2.title.bar', 'Эффекты'), h('div.seg', presets.map(([b]) => b)), h('div.list',
+      slider('glass', 'Прозрачность', 'Насколько сквозь карточки виден фон', percent),
+      slider('blur', 'Размытие', 'Матовость стекла: заметнее на прозрачных карточках', px),
+      slider('glow', 'Подсветка фона', 'Цветные пятна под стеклом', percent),
+      slider('round', 'Скругление', 'Углы карточек и плиток', px))),
+    h('section', h('h2.title.bar', 'Цвет и тема'), h('div.list',
+      h('div', h('p.sub-h', 'Тема'), h('div.seg', [['auto', 'Как в Telegram'], ['light', 'Светлая'], ['dark', 'Тёмная']].map(([id, x]) => h('button', { 'aria-pressed': String(look.theme === id), onclick: () => { look.theme = id; again(); } }, x)))),
+      h('div', h('p.sub-h', 'Цвет: ' + (look.color === 'tg' ? 'как в Telegram' : COLORS[look.color][0].toLowerCase())),
+        h('div.sws', swatch('tg', 'Как в Telegram', rgbOf(tgTheme.button_color) ? tgTheme.button_color : '#2b6fd6'), Object.entries(COLORS).map(([id, [x, c]]) => swatch(id, x, c)))),
+      h('button.row', { role: 'switch', 'aria-checked': String(look.motion), onclick: () => { look.motion = !look.motion; again(); } }, h('span', 'Анимации', h('small', 'Переходы между экранами и днями')), h('span.switch')))),
+    h('section', h('button.btn.plain', { onclick: () => { Object.assign(look, LOOK_DEFAULT); again(); toast('Оформление сброшено'); } }, 'Сбросить оформление'), h('p.empty', 'Настройки хранятся на этом устройстве. Если приложение тормозит, выбери «Без эффектов».')),
+  ];
+}
+
 // ---------- шторка и действия ----------
 
 function openSheet(...kids) {
@@ -622,20 +730,41 @@ async function act(button, fn) {
 const TABS = [['today', 'Сегодня', viewToday], ['week', 'Расписание', viewWeek], ['due', 'Дедлайны', viewDue], ['exam', 'Сессия', viewExam], ['more', 'Ещё', viewMore]];
 
 function drawTabs() {
-  const hot = futureDeadlines().filter((d) => d.time - now() <= 86400).length;
-  $('#tabs').replaceChildren(...TABS.map(([id, t]) => h('button', { 'aria-current': S.tab === id ? 'page' : null, onclick: () => go(id) },
-    icon(id), t, id === 'due' && hot > 0 && h('span.cnt', { 'aria-label': 'горит: ' + hot }, String(hot)))));
-  $('#tabs').hidden = false;
+  const nav = $('#tabs');
+  if (!nav.childElementCount) { // панель создаём один раз, чтобы отметка вкладки ехала плавно
+    nav.append(h('span.ind'), ...TABS.map(([id, t]) => h('button', { onclick: () => go(id) }, icon(id), t, id === 'due' && h('span.cnt', { hidden: true }))));
+    nav.hidden = false;
+  }
+  const hot = futureDeadlines().filter((d) => d.time - now() <= 86400).length, cnt = nav.querySelector('.cnt');
+  cnt.hidden = !hot;
+  cnt.textContent = hot;
+  cnt.setAttribute('aria-label', 'горит: ' + hot);
+  nav.querySelectorAll('button').forEach((b, i) => {
+    if (TABS[i][0] === S.tab) { b.setAttribute('aria-current', 'page'); nav.style.setProperty('--i', i); } else b.removeAttribute('aria-current');
+  });
+}
+
+// show открывает другой экран: сверху и с появлением. Обычный render обновляет текущий на месте.
+let enterTimer;
+async function show() {
+  await render();
+  scrollTo(0, 0);
+  const v = $('#view');
+  v.classList.remove('enter');
+  void v.offsetWidth; // перезапуск анимации
+  v.classList.add('enter');
+  clearTimeout(enterTimer);
+  enterTimer = setTimeout(() => v.classList.remove('enter'), 450);
 }
 
 function go(tab) {
   buzz();
   if (tab === 'week' && S.tab === 'week') { S.day = today(); S.mode = 'day'; }
   S.tab = tab; S.sub = null;
-  render().then(() => scrollTo(0, 0));
+  show();
 }
-function openSub(id) { S.tab = 'more'; S.sub = id; render().then(() => scrollTo(0, 0)); }
-function goBack() { if ($('#sheet').open) closeSheet(); else { S.sub = null; render().then(() => scrollTo(0, 0)); } }
+function openSub(id) { S.tab = 'more'; S.sub = id; show(); }
+function goBack() { if ($('#sheet').open) closeSheet(); else { S.sub = null; show(); } }
 function syncBack() {
   if (!atLeast('6.1')) return;
   document.body.classList.add('native-back');
@@ -661,22 +790,144 @@ async function render() {
   if (c2) c2.scrollLeft = x;
 }
 
-// Свайп по дню расписания листает дни.
-let touch = null;
-$('#view').addEventListener('touchstart', (e) => { touch = e.target.closest('#swipe') && e.touches.length === 1 ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
+// ---------- листание расписания ----------
+
+const EASE = 'cubic-bezier(.3, .9, .3, 1)';
+const moves = () => look.motion && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+const slideX = (x) => `translateX(${x}px)`;
+const slideInd = (i) => `translateX(calc(${i} * (100% + 3px)))`;
+const pageStep = (pane) => pane.offsetWidth + 16; // ширина страницы и поле у края экрана
+const animate = (el, frames, ms = 320) => el.animate(frames, { duration: ms, easing: EASE });
+
+// turnTo открывает другой день, неделю или режим. Старая страница уезжает, новая приезжает с той же скоростью.
+// Прозрачность страниц не трогаем: внутри прозрачного блока размытие стекла отключается и карточки мигают.
+async function turnTo(day, mode = S.mode) {
+  const wasDay = S.day, wasMode = S.mode, old = $('#pager')?.firstElementChild;
+  const x = old ? new DOMMatrix(getComputedStyle(old).transform).m41 : 0; // страницу могли уже сдвинуть пальцем
+  const height = old ? old.offsetHeight : 0, wasInd = $('.strip .ind')?.style.getPropertyValue('--i');
+  buzz();
+  S.day = day; S.mode = mode;
+  await render();
+  const pager = $('#pager'), pane = pager?.firstElementChild;
+  if (!pane || S.day !== day || S.mode !== mode) return; // пока грузили, выбрали другое
+  if (scrollY > 0) scrollTo({ top: 0, behavior: moves() ? 'smooth' : 'auto' });
+  if (!moves() || !old || old === pane) return;
+
+  if (mode !== wasMode) {
+    for (const el of pane.children) animate(el, [{ transform: 'translateY(14px)', opacity: 0 }, {}]);
+    return;
+  }
+  const a = mode === 'week' ? monday(wasDay) : wasDay, b = mode === 'week' ? monday(day) : day;
+  if (a === b) return;
+  const dir = b > a ? 1 : -1, step = pageStep(pane);
+  old.getAnimations().forEach((an) => an.cancel());
+  old.classList.add('gone');
+  old.inert = true;
+  pager.append(old);
+  pager.style.minHeight = height + 'px'; // иначе короткий день дёрнет прокрутку
+  setTimeout(() => { pager.style.minHeight = ''; }, 600);
+  const out = animate(old, [{ transform: slideX(x) }, { transform: slideX(-dir * step) }]);
+  out.effect.updateTiming({ fill: 'forwards' });
+  out.onfinish = () => old.remove();
+  animate(pane, [{ transform: slideX(x + dir * step) }, { transform: slideX(0) }]);
+
+  const ind = $('.strip .ind');
+  if (monday(wasDay) !== monday(day)) {
+    for (const el of [...$('.strip').children, $('.weeknav div')]) {
+      const to = el === ind ? slideInd(el.style.getPropertyValue('--i')) : '';
+      animate(el, [{ transform: `translateX(${dir * 30}px) ${to}`, opacity: 0 }, { transform: to || 'none', opacity: 1 }]);
+    }
+  } else if (ind && wasInd) {
+    animate(ind, [{ transform: slideInd(wasInd) }, { transform: slideInd(ind.style.getPropertyValue('--i')) }]);
+    animate($('.strip .lit'), [{ color: 'var(--ink)' }, {}], 200);
+  }
+}
+
+// Белым пишем тот день, под которым сейчас отметка.
+function light(i) { document.querySelectorAll('.strip button').forEach((b, n) => b.classList.toggle('lit', n === i)); }
+
+// Свайп: страница идёт за пальцем, рядом сразу видна соседняя.
+let drag = null;
+
+function dragMove(dx) {
+  const { pane, step } = drag, dir = dx < 0 ? 1 : -1;
+  drag.dx = dx;
+  if (!moves()) return;
+  if (dir !== drag.dir) {
+    drag.next?.remove();
+    drag.dir = dir;
+    drag.next = paneFor(addDays(S.day, dir * (S.mode === 'week' ? 7 : 1)));
+    drag.next.classList.add('gone');
+    drag.next.inert = true;
+    drag.pager.append(drag.next);
+  }
+  pane.style.transform = slideX(dx);
+  drag.next.style.transform = slideX(dx + dir * step);
+  if (!drag.ind) return;
+  const at = Math.min(6, Math.max(0, drag.i - dx / step));
+  drag.ind.style.setProperty('--i', at.toFixed(3));
+  light(Math.round(at));
+}
+
+function dragEnd(commit) {
+  const d = drag;
+  drag = null;
+  if (!d || !d.on) return;
+  const dir = d.dx < 0 ? 1 : -1;
+  if (commit && (Math.abs(d.dx) > d.step * 0.3 || (Math.abs(d.dx) > 24 && d.speed * -dir > 0.35))) {
+    turnTo(addDays(S.day, dir * (S.mode === 'week' ? 7 : 1)));
+    return;
+  }
+  if (!d.next) return;
+  d.pane.style.transform = '';
+  animate(d.pane, [{ transform: slideX(d.dx) }, { transform: slideX(0) }], 240);
+  const back = animate(d.next, [{ transform: slideX(d.dx + dir * d.step) }, { transform: slideX(dir * d.step) }], 240);
+  back.effect.updateTiming({ fill: 'forwards' });
+  back.onfinish = () => d.next.remove();
+  if (d.ind) {
+    const from = d.ind.style.getPropertyValue('--i');
+    d.ind.style.setProperty('--i', d.i);
+    light(d.i);
+    animate(d.ind, [{ transform: slideInd(from) }, { transform: slideInd(d.i) }], 240);
+  }
+}
+
+$('#view').addEventListener('touchstart', (e) => {
+  dragEnd(false); // второй палец отменяет свайп
+  const pager = e.target.closest('#pager');
+  if (!pager || e.touches.length !== 1) return;
+  const { clientX, clientY } = e.touches[0];
+  drag = { pager, x: clientX, y: clientY, lastX: clientX, lastT: e.timeStamp, dx: 0, speed: 0, on: false };
+}, { passive: true });
+$('#view').addEventListener('touchmove', (e) => {
+  if (!drag) return;
+  const { clientX, clientY } = e.touches[0], dx = clientX - drag.x, dy = clientY - drag.y;
+  if (!drag.on) {
+    if (Math.hypot(dx, dy) < 10) return;
+    if (!drag.pager.isConnected || Math.abs(dx) < Math.abs(dy) * 1.3) { drag = null; return; } // это прокрутка
+    const pane = drag.pager.firstElementChild, ind = $('.strip .ind');
+    drag.pager.querySelectorAll('.gone').forEach((el) => el.remove());
+    pane.getAnimations().forEach((an) => an.cancel());
+    Object.assign(drag, { on: true, x: clientX, pane, step: pageStep(pane), ind, i: ind ? +ind.style.getPropertyValue('--i') : 0 });
+    ind?.getAnimations().forEach((an) => an.cancel());
+  }
+  const dt = e.timeStamp - drag.lastT;
+  if (dt > 0) drag.speed = drag.speed * 0.4 + ((clientX - drag.lastX) / dt) * 0.6;
+  drag.lastX = clientX; drag.lastT = e.timeStamp;
+  dragMove(clientX - drag.x);
+}, { passive: true });
 $('#view').addEventListener('touchend', (e) => {
-  if (!touch) return;
-  const dx = e.changedTouches[0].clientX - touch[0], dy = e.changedTouches[0].clientY - touch[1];
-  touch = null;
-  if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.8) return;
-  buzz(); S.day = addDays(S.day, dx < 0 ? 1 : -1); render();
+  if (drag && e.timeStamp - drag.lastT > 80) drag.speed = 0; // палец остановился перед тем, как отпустить
+  dragEnd(true);
 });
+$('#view').addEventListener('touchcancel', () => dragEnd(false));
+
 $('#sheet').addEventListener('click', (e) => { if (e.target === e.currentTarget && e.offsetY < 0) closeSheet(); });
 $('#sheet').addEventListener('close', () => { document.body.append($('#toast')); syncBack(); });
 
 // Раз в полминуты обновляем «осталось», раз в 5 минут и при возвращении — данные.
 async function tick() {
-  if (document.hidden || !S.data || $('#sheet').open || S.sub) return;
+  if (document.hidden || !S.data || $('#sheet').open || S.sub || drag) return;
   if (Date.now() - S.loadedAt > 5 * 60e3) { try { await refresh(); } catch {} return; }
   if (S.tab !== 'more') render();
 }
@@ -697,9 +948,9 @@ async function start() {
   render();
 }
 
-let theme = {};
-try { theme = JSON.parse(launch.get('tgWebAppThemeParams') || '{}'); } catch {}
-applyTheme(theme);
+try { tgTheme = JSON.parse(launch.get('tgWebAppThemeParams') || '{}') || {}; } catch {}
+applyLook();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyLook);
 $('#tg-sdk').addEventListener('load', sdkReady);
 sdkReady();
 start();
