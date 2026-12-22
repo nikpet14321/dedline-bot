@@ -110,7 +110,11 @@ func (b *Bot) pinnedContent() (string, *tgbotapi.InlineKeyboardMarkup) {
 		text = cut + "\n\n… остальное — /deadlines"
 	}
 	var kb *tgbotapi.InlineKeyboardMarkup
-	if rows := deadlineButtons(b.futureDeadlines(), b.cfg.Location, 5); len(rows) > 0 {
+	rows := deadlineButtons(b.futureDeadlines(), b.cfg.Location, 5)
+	if link := b.appLink(); link != "" {
+		rows = append(rows, row(tgbotapi.NewInlineKeyboardButtonURL(appButtonText, link)))
+	}
+	if len(rows) > 0 {
 		kb = keyboard(rows...)
 	}
 	return text, kb
@@ -131,6 +135,8 @@ func (b *Bot) updatePinned(ctx context.Context) {
 	if chat == 0 || b.api == nil {
 		return
 	}
+	b.pinMu.Lock() // проверки, команды и приложение могут обновлять закреп одновременно
+	defer b.pinMu.Unlock()
 	text, kb := b.pinnedContent()
 	sig := pinnedSig(text, kb)
 	var id int
@@ -209,11 +215,18 @@ func (b *Bot) cmdPin(ctx context.Context, m *tgbotapi.Message) {
 	if !b.isAdmin(m) {
 		return
 	}
+	text, _ := b.repin(ctx)
+	b.reply(m, text)
+}
+
+// repin заново отправляет и закрепляет список. Возвращает ответ пользователю и получилось ли.
+func (b *Bot) repin(ctx context.Context) (string, bool) {
 	chat := b.cfg.GroupChatID
 	if chat == 0 {
-		b.reply(m, "Сначала впиши GROUP_CHAT_ID в .env (узнать: /chatid в чате группы).")
-		return
+		return "Сначала впиши GROUP_CHAT_ID в .env (узнать: /chatid в чате группы).", false
 	}
+	b.pinMu.Lock()
+	defer b.pinMu.Unlock()
 	var oldID int
 	b.store.View(func(s *storage.State) {
 		if s.PinnedChat == chat {
@@ -222,16 +235,14 @@ func (b *Bot) cmdPin(ctx context.Context, m *tgbotapi.Message) {
 	})
 	text, kb := b.pinnedContent()
 	if err := b.createPinned(ctx, chat, text, kb, oldID); err != nil {
-		b.reply(m, "❌ "+esc(err.Error()))
-		return
+		return "❌ " + esc(err.Error()), false
 	}
 	var warned bool
 	b.store.View(func(s *storage.State) { warned = s.PinWarned })
 	if warned {
-		b.reply(m, "📌 Список отправил, но закрепить не вышло — нужно право «Закреплять сообщения».")
-		return
+		return "📌 Список отправил, но закрепить не вышло — нужно право «Закреплять сообщения».", false
 	}
-	b.reply(m, "📌 Закрепил список дедлайнов в группе. Дальше буду обновлять его сам.")
+	return "📌 Закрепил список дедлайнов в группе. Дальше буду обновлять его сам.", true
 }
 
 // ---------- изменения расписания на сегодня и завтра ----------

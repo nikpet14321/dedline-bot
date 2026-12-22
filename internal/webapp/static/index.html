@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>Дедлайны и расписание</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css?v={{version}}">
+<!-- async: если telegram.org не открывается, приложение всё равно работает на данных из адреса -->
+<script async src="https://telegram.org/js/telegram-web-app.js" id="tg-sdk"></script>
+<script defer src="app.js?v={{version}}"></script>
+</head>
+<body>
+<main id="view" tabindex="-1" aria-live="off"><p class="boot">Загружаю…</p></main>
+<nav id="tabs" aria-label="Разделы" hidden></nav>
+<dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

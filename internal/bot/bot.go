@@ -52,6 +52,8 @@ type Bot struct {
 	sched    *schedule.Client
 	checkNow chan struct{}
 
+	pinMu sync.Mutex // закреплённое сообщение правим по одному
+
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
 	lastRelogin time.Time
 
@@ -110,6 +112,7 @@ func (b *Bot) Run(ctx context.Context) {
 	b.touchAlive(ctx) // если бот долго не работал — скажем об этом
 
 	go b.checksLoop(ctx)
+	b.startWebApp(ctx)
 
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
@@ -142,6 +145,9 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
 	)
+	if b.appEnabled() {
+		cmds.Commands = append([]tgbotapi.BotCommand{{Command: "app", Description: "Открыть приложение"}}, cmds.Commands...)
+	}
 	if _, err := b.api.Request(cmds); err != nil {
 		log.Printf("не удалось задать меню команд: %v", err)
 	}
@@ -268,6 +274,7 @@ func (b *Bot) sendAdminKB(ctx context.Context, text string, kb *tgbotapi.InlineK
 		log.Printf("[для админа] %s", text)
 		return
 	}
+	b.addFeed(text, true)
 	b.sendKB(ctx, b.cfg.AdminID, text, kb)
 }
 
@@ -281,6 +288,7 @@ func (b *Bot) sendGroupKB(ctx context.Context, text string, kb *tgbotapi.InlineK
 		b.sendAdminKB(ctx, "(GROUP_CHAT_ID не задан, это сообщение ушло бы в чат группы)\n\n"+text, kb)
 		return
 	}
+	b.addFeed(text, false)
 	b.sendKB(ctx, b.cfg.GroupChatID, text, kb)
 }
 
@@ -290,6 +298,15 @@ func (b *Bot) reply(m *tgbotapi.Message, text string) {
 
 // replyKB отвечает на команду; в группе — ответом на сообщение с командой.
 func (b *Bot) replyKB(m *tgbotapi.Message, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if kb == nil {
+		b.replyMarkup(m, text, nil)
+		return
+	}
+	b.replyMarkup(m, text, *kb)
+}
+
+// replyMarkup — то же с любой разметкой: кнопок web_app в библиотеке ещё нет.
+func (b *Bot) replyMarkup(m *tgbotapi.Message, text string, markup any) {
 	parts := splitMessage(text, 4000)
 	for i, part := range parts {
 		msg := tgbotapi.NewMessage(m.Chat.ID, part)
@@ -298,8 +315,8 @@ func (b *Bot) replyKB(m *tgbotapi.Message, text string, kb *tgbotapi.InlineKeybo
 		if !m.Chat.IsPrivate() {
 			msg.ReplyToMessageID = m.MessageID
 		}
-		if i == len(parts)-1 && kb != nil {
-			msg.ReplyMarkup = *kb
+		if i == len(parts)-1 && markup != nil {
+			msg.ReplyMarkup = markup
 		}
 		if _, err := b.api.Send(msg); err != nil {
 			log.Printf("ответ в %d: %v", m.Chat.ID, err)
@@ -328,7 +345,10 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 	}
 	switch m.Command() {
 	case "start", "help", "menu":
-		b.replyScreen(m, screen{b.helpText(b.isAdmin(m) && m.Chat.IsPrivate()), menuKeyboard(b.isAdmin(m) && m.Chat.IsPrivate())})
+		admin := b.isAdmin(m) && m.Chat.IsPrivate()
+		b.replyMarkup(m, b.helpText(admin), b.withAppButton(menuKeyboard(admin), m.Chat.IsPrivate()))
+	case "app":
+		b.cmdApp(m)
 	case "myid":
 		if m.From != nil {
 			b.reply(m, fmt.Sprintf("Твой Telegram ID: <code>%d</code>", m.From.ID))
@@ -377,6 +397,10 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 }
 
 func (b *Bot) helpText(admin bool) string {
+	appHelp := ""
+	if b.appEnabled() {
+		appHelp = "\n/app — открыть приложение: всё то же, но нагляднее"
+	}
 	t := `🤖 Бот дедлайнов РТУ МИРЭА
 
 /deadlines — ближайшие дедлайны из СДО
@@ -388,7 +412,7 @@ func (b *Bot) helpText(admin bool) string {
 /add — добавить свой дедлайн (чего нет в СДО)
 /manual — свои дедлайны
 /chatid — ID этого чата
-/myid — твой Telegram ID
+/myid — твой Telegram ID` + appHelp + `
 
 В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час.
 
@@ -418,14 +442,21 @@ func (b *Bot) cmdCookie(ctx context.Context, m *tgbotapi.Message) {
 		b.send(ctx, b.cfg.AdminID, "⚠️ Cookie нельзя присылать в общий чат! Я попытался удалить сообщение. Выйди из СДО, войди заново и пришли новую cookie сюда, в личку.")
 		return
 	}
-	value := strings.TrimSpace(m.CommandArguments())
-	value = strings.TrimPrefix(value, "MoodleSession=")
-	value = strings.Trim(value, `"' ;`)
+	value := normSession(m.CommandArguments())
 	if value == "" {
 		b.reply(m, cookieHelp)
 		return
 	}
+	if problem := b.applyCookie(ctx, value); problem != "" {
+		b.reply(m, problem)
+		return
+	}
+	b.reply(m, "✅ Сессия СДО работает. Сообщение с cookie удалено. Запускаю проверку.")
+}
 
+// applyCookie проверяет и сохраняет cookie СДО, потом запускает проверку.
+// Пустая строка — всё хорошо, иначе — что ответить пользователю.
+func (b *Bot) applyCookie(ctx context.Context, value string) (problem string) {
 	old := b.sdo.Session()
 	b.sdo.SetSession(value)
 	checkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -435,18 +466,16 @@ func (b *Bot) cmdCookie(ctx context.Context, m *tgbotapi.Message) {
 			b.sdo.SetSession(old)
 		}
 		if errors.Is(err, sdo.ErrSessionExpired) {
-			b.reply(m, "❌ С этой cookie СДО не пускает. Проверь, что скопировал значение целиком и что в браузере ты вошёл в СДО.")
-		} else {
-			b.reply(m, "❌ Не удалось проверить cookie: "+esc(err.Error()))
+			return "❌ С этой cookie СДО не пускает. Проверь, что скопировал значение целиком и что в браузере ты вошёл в СДО."
 		}
-		return
+		return "❌ Не удалось проверить cookie: " + esc(err.Error())
 	}
 	b.store.Update(func(s *storage.State) {
 		s.MoodleSession = b.sdo.Session()
 		s.SessionDead = false
 	})
-	b.reply(m, "✅ Сессия СДО работает. Сообщение с cookie удалено. Запускаю проверку.")
 	b.triggerCheck()
+	return ""
 }
 
 func (b *Bot) deadlinesText() string {

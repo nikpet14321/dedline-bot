@@ -1,0 +1,600 @@
+package bot
+
+// Данные для приложения. Берутся из того же состояния, что и ответы на команды.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+
+	"dedline-bot/internal/schedule"
+	"dedline-bot/internal/sdo"
+	"dedline-bot/internal/storage"
+	"dedline-bot/internal/webapp"
+)
+
+// ---------- общее состояние: дедлайны, сессия, права ----------
+
+type deadlineDTO struct {
+	Key      string `json:"key"`
+	N        int    `json:"n,omitempty"` // номер своего дедлайна
+	Name     string `json:"name"`
+	Course   string `json:"course"`
+	Kind     string `json:"kind"`
+	KindText string `json:"kindText"`
+	URL      string `json:"url,omitempty"`
+	Time     int64  `json:"time"`
+	Day      string `json:"day"` // 20261225
+	Clock    string `json:"clock"`
+	AddedBy  string `json:"addedBy,omitempty"`
+}
+
+func (b *Bot) deadlineDTO(d *storage.Deadline) deadlineDTO {
+	t := time.Unix(d.Time, 0).In(b.cfg.Location)
+	out := deadlineDTO{Key: strconv.FormatInt(d.ID, 10), Name: d.Name, Course: d.Course, Kind: d.Kind,
+		KindText: kindText(d.Kind), URL: d.URL, Time: d.Time, Day: t.Format(dateKey), Clock: t.Format("15:04"), AddedBy: d.AddedBy}
+	if d.Kind == manualKind {
+		out.N = int(-d.ID)
+		out.KindText = "свой дедлайн"
+	}
+	return out
+}
+
+type examDTO struct {
+	Day   string `json:"day"`
+	Start int64  `json:"start"`
+	Clock string `json:"clock"`
+	lessonDTO
+}
+
+type sessionDTO struct {
+	Running bool   `json:"running"`
+	Days    int    `json:"days"` // до начала, а если уже идёт — до конца (включая сегодня)
+	From    string `json:"from"`
+	To      string `json:"to"`
+}
+
+func (b *Bot) sessionDTO(weeks []storage.WeekMark, now time.Time) *sessionDTO {
+	s, e, ok := sessionSpan(weeks, b.cfg.Location, now)
+	if !ok {
+		return nil
+	}
+	out := &sessionDTO{From: s.Format(dateKey), To: e.AddDate(0, 0, -1).Format(dateKey)}
+	target := s
+	if !s.After(now) {
+		out.Running, target = true, e
+	}
+	out.Days = int(target.Sub(startOfDay(now)).Hours() / 24)
+	return out
+}
+
+func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, error) {
+	now := b.now()
+	loc := b.cfg.Location
+	deadlines := []deadlineDTO{}
+	for _, d := range b.futureDeadlines() {
+		deadlines = append(deadlines, b.deadlineDTO(d))
+	}
+	lessons, weeks := b.scheduleData()
+	exams := []examDTO{}
+	for _, o := range upcomingControls(lessons, now, loc, examsHorizon) {
+		exams = append(exams, examDTO{Day: o.Start.Format(dateKey), Start: o.Start.Unix(), Clock: o.Start.Format("15:04"), lessonDTO: newLessonDTO(o.Lesson)})
+	}
+	marks := []map[string]any{}
+	for _, r := range reminders {
+		marks = append(marks, map[string]any{"key": r.key, "sec": int(r.d.Seconds()), "urgent": urgentReminder[r.key]})
+	}
+	var dead bool
+	var checked time.Time
+	var group string
+	b.store.View(func(s *storage.State) {
+		dead, checked, group = s.SessionDead, s.LastDeadlineCheck, s.ScheduleGroupName
+	})
+	if group == "" {
+		group = b.cfg.ScheduleGroup
+	}
+	return map[string]any{
+		"user":      map[string]any{"id": u.ID, "name": u.FirstName, "admin": b.isAdminID(u.ID), "editor": b.isEditorID(u.ID)},
+		"group":     group,
+		"tz":        loc.String(),
+		"now":       now.Unix(),
+		"sdoURL":    b.cfg.SDOURL,
+		"sdoDead":   dead || !b.hasSession(),
+		"checkedAt": unixOrZero(checked),
+		"reminders": marks,
+		"quiet":     b.quietText(),
+		"deadlines": deadlines,
+		"exams":     exams,
+		"session":   b.sessionDTO(weeks, now),
+	}, nil
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+func (b *Bot) quietText() string {
+	from, to := b.cfg.QuietFrom, b.cfg.QuietTo
+	if from == to {
+		return ""
+	}
+	return fmt.Sprintf("%02d:%02d–%02d:%02d", from/60, from%60, to/60, to%60)
+}
+
+// ---------- расписание ----------
+
+type lessonDTO struct {
+	Kind     string `json:"type"` // для цвета: lecture, practice, lab, self, control, other
+	TypeName string `json:"typeName"`
+	Title    string `json:"title"`
+	Location string `json:"location,omitempty"`
+	Teacher  string `json:"teacher,omitempty"`
+}
+
+func newLessonDTO(l storage.Lesson) lessonDTO {
+	t, title := splitType(l)
+	kind := "other"
+	switch {
+	case isControl(l):
+		kind = "control"
+	case t.name == "лекция":
+		kind = "lecture"
+	case t.name == "практика":
+		kind = "practice"
+	case t.name == "лабораторная":
+		kind = "lab"
+	case t.name == "самостоятельная работа":
+		kind = "self"
+	}
+	return lessonDTO{Kind: kind, TypeName: t.name, Title: title, Location: l.Location, Teacher: l.Teacher}
+}
+
+type blockDTO struct {
+	Pairs   string      `json:"pairs"` // «2–3 пары», пусто — нестандартное время
+	Short   string      `json:"short"` // «2–3»
+	Count   int         `json:"count"`
+	Start   int64       `json:"start"`
+	End     int64       `json:"end"`
+	From    string      `json:"from"`
+	To      string      `json:"to"`
+	Lessons []lessonDTO `json:"lessons"`
+}
+
+type dayDTO struct {
+	Day    string     `json:"day"`
+	Week   string     `json:"week,omitempty"` // «17 неделя», «Сессия»
+	Blocks []blockDTO `json:"blocks"`
+}
+
+const maxScheduleDays = 42
+
+func (b *Bot) apiSchedule(_ context.Context, r *http.Request, _ webapp.User) (any, error) {
+	loc := b.cfg.Location
+	from, err := time.ParseInLocation(dateKey, r.URL.Query().Get("from"), loc)
+	if err != nil {
+		return nil, apiErr{http.StatusBadRequest, "Не понял дату."}
+	}
+	n, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	n = min(max(n, 1), maxScheduleDays)
+
+	lessons, weeks := b.scheduleData()
+	days := []dayDTO{}
+	for i := 0; i < n; i++ {
+		day := from.AddDate(0, 0, i)
+		d := dayDTO{Day: day.Format(dateKey), Week: schedule.WeekTitle(weeks, day), Blocks: []blockDTO{}}
+		for _, bl := range buildBlocks(schedule.LessonsOn(lessons, day, loc)) {
+			x := blockDTO{Pairs: bl.pairsLabel(false), Short: bl.pairsLabel(true), Count: bl.count(), Start: bl.start.Unix(), End: bl.end.Unix(),
+				From: bl.start.Format("15:04"), To: bl.end.Format("15:04")}
+			for _, l := range bl.lessons {
+				x.Lessons = append(x.Lessons, newLessonDTO(l))
+			}
+			d.Blocks = append(d.Blocks, x)
+		}
+		days = append(days, d)
+	}
+	return map[string]any{"loaded": len(lessons) > 0, "days": days}, nil
+}
+
+// ---------- свои дедлайны ----------
+
+const (
+	maxNameLen   = 200
+	maxCourseLen = 40 // как в /add: дальше двоеточие уже не считается курсом
+)
+
+func (b *Bot) apiAddDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	var in struct {
+		Date   string `json:"date"` // 2026-12-25
+		Clock  string `json:"clock"`
+		Course string `json:"course"`
+		Name   string `json:"name"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	bad := func(msg string) error { return apiErr{http.StatusBadRequest, msg} }
+	name, course := clean(in.Name), clean(in.Course)
+	if in.Clock == "" {
+		in.Clock = "23:59"
+	}
+	when, err := time.ParseInLocation("2006-01-02 15:04", in.Date+" "+in.Clock, b.cfg.Location)
+	now := b.now()
+	switch {
+	case name == "":
+		return nil, bad("Напиши, что нужно сделать.")
+	case utf8.RuneCountInString(name) > maxNameLen:
+		return nil, bad(fmt.Sprintf("Слишком длинное название: можно до %d символов.", maxNameLen))
+	case utf8.RuneCountInString(course) > maxCourseLen:
+		return nil, bad(fmt.Sprintf("Слишком длинное название предмета: можно до %d символов.", maxCourseLen))
+	case err != nil:
+		return nil, bad("Проверь дату и время.")
+	case !when.After(now):
+		return nil, bad("Этот срок уже прошёл.")
+	case when.After(now.AddDate(2, 0, 0)):
+		return nil, bad("Срок слишком далеко: проверь год.")
+	}
+	d := b.saveManual(when, course, name, userName(tgUser(u)))
+	b.announceManual(ctx, &d)
+	b.updatePinned(ctx)
+	return b.deadlineDTO(&d), nil
+}
+
+func (b *Bot) apiDeleteDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || n <= 0 {
+		return nil, apiErr{http.StatusBadRequest, "Непонятный номер дедлайна."}
+	}
+	if _, err := b.removeManual(ctx, n, tgUser(u), true); err != nil {
+		return nil, apiErr{http.StatusNotFound, capitalize(err.Error()) + "."}
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func tgUser(u webapp.User) *tgbotapi.User {
+	return &tgbotapi.User{ID: u.ID, FirstName: u.FirstName, LastName: u.LastName, UserName: u.UserName}
+}
+
+// ---------- лента ----------
+
+func (b *Bot) apiFeed(_ context.Context, _ *http.Request, u webapp.User) (any, error) {
+	admin := b.isAdminID(u.ID)
+	items := []map[string]any{}
+	b.store.View(func(s *storage.State) {
+		for i := len(s.Feed) - 1; i >= 0; i-- {
+			f := s.Feed[i]
+			if f.Admin && !admin {
+				continue
+			}
+			items = append(items, map[string]any{"at": f.At.Unix(), "html": f.Text, "admin": f.Admin})
+		}
+	})
+	return map[string]any{"items": items}, nil
+}
+
+// ---------- владельцу: оценки, курсы, уведомления ----------
+
+type gradeDTO struct {
+	Name  string `json:"name"`
+	Grade string `json:"grade,omitempty"` // пусто — оценки ещё нет
+	Max   string `json:"max,omitempty"`
+	URL   string `json:"url,omitempty"`
+	Total bool   `json:"total,omitempty"`
+}
+
+// gradeMax — верхняя граница диапазона «0–20».
+func gradeMax(r string) string {
+	r = strings.ReplaceAll(r, "–", "-")
+	if i := strings.LastIndex(r, "-"); i >= 0 {
+		return strings.TrimSpace(r[i+1:])
+	}
+	return ""
+}
+
+// idLess сравнивает числовые id из СДО: у более новых элементов они больше.
+func idLess(a, b string) bool {
+	x, _ := strconv.ParseInt(a, 10, 64)
+	y, _ := strconv.ParseInt(b, 10, 64)
+	if x != y {
+		return x < y
+	}
+	return a < b
+}
+
+func (b *Bot) apiGrades(context.Context, *http.Request, webapp.User) (any, error) {
+	type course struct {
+		Name  string     `json:"name"`
+		URL   string     `json:"url"`
+		Items []gradeDTO `json:"items"`
+	}
+	courses := []course{}
+	var checked time.Time
+	b.store.View(func(s *storage.State) {
+		checked = s.LastGradesCheck
+		for id, items := range s.Grades {
+			if len(items) == 0 {
+				continue
+			}
+			c := course{Name: "Курс " + id, URL: b.cfg.SDOURL + "/grade/report/user/index.php?id=" + id}
+			if sc := s.Courses[id]; sc != nil {
+				c.Name = sc.Name
+			}
+			ids := make([]string, 0, len(items))
+			for k := range items {
+				ids = append(ids, k)
+			}
+			sort.Slice(ids, func(i, j int) bool {
+				if a, z := items[ids[i]].Total, items[ids[j]].Total; a != z {
+					return z // итоги — в конце
+				}
+				return idLess(ids[i], ids[j])
+			})
+			for _, k := range ids {
+				it := items[k]
+				g := gradeDTO{Name: it.Name, Max: gradeMax(it.Range), URL: it.URL, Total: it.Total}
+				if hasGrade(it.Grade) {
+					g.Grade = it.Grade
+				}
+				c.Items = append(c.Items, g)
+			}
+			courses = append(courses, c)
+		}
+	})
+	sort.Slice(courses, func(i, j int) bool { return courses[i].Name < courses[j].Name })
+	return map[string]any{"courses": courses, "checkedAt": unixOrZero(checked)}, nil
+}
+
+func (b *Bot) apiCourses(context.Context, *http.Request, webapp.User) (any, error) {
+	type activity struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+		URL  string `json:"url,omitempty"`
+	}
+	type section struct {
+		Name  string     `json:"name"`
+		Items []activity `json:"items"`
+	}
+	type course struct {
+		Name     string    `json:"name"`
+		URL      string    `json:"url"`
+		Count    int       `json:"count"`
+		Sections []section `json:"sections"`
+	}
+	courses := []course{}
+	var checked time.Time
+	b.store.View(func(s *storage.State) {
+		checked = s.LastCoursesCheck
+		for _, sc := range s.Courses {
+			c := course{Name: sc.Name, URL: sc.URL, Count: len(sc.Activities), Sections: []section{}}
+			ids := make([]string, 0, len(sc.Activities))
+			for k := range sc.Activities {
+				ids = append(ids, k)
+			}
+			sort.Slice(ids, func(i, j int) bool { return idLess(ids[i], ids[j]) })
+			at := map[string]int{}
+			for _, k := range ids {
+				a := sc.Activities[k]
+				i, ok := at[a.Section]
+				if !ok {
+					i = len(c.Sections)
+					at[a.Section] = i
+					c.Sections = append(c.Sections, section{Name: a.Section})
+				}
+				c.Sections[i].Items = append(c.Sections[i].Items, activity{a.Name, sdo.TypeName(a.Type), a.URL})
+			}
+			courses = append(courses, c)
+		}
+	})
+	sort.Slice(courses, func(i, j int) bool { return courses[i].Name < courses[j].Name })
+	return map[string]any{"courses": courses, "checkedAt": unixOrZero(checked)}, nil
+}
+
+// apiNotifications читает «колокольчик» СДО прямо сейчас (в состоянии бот хранит только последний номер).
+func (b *Bot) apiNotifications(ctx context.Context, _ *http.Request, _ webapp.User) (any, error) {
+	noSession := apiErr{http.StatusServiceUnavailable, "Нет доступа к СДО. Обнови сессию в разделе «Доступ к СДО»."}
+	if !b.sdoUsable() {
+		return nil, noSession
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	list, err := b.sdo.Notifications(ctx, 30)
+	if errors.Is(err, sdo.ErrSessionExpired) {
+		b.triggerCheck() // пусть обычная проверка перезайдёт через SSO или предупредит владельца
+		return nil, noSession
+	}
+	if err != nil {
+		return nil, apiErr{http.StatusBadGateway, "СДО не ответила. Попробуй ещё раз чуть позже."}
+	}
+	items := []map[string]any{}
+	for _, n := range list {
+		subject, text := clean(plainText(n.Subject)), clean(plainText(n.SmallMessage))
+		if text == "" {
+			text = clean(plainText(n.FullMessage))
+		}
+		if text == subject {
+			text = ""
+		}
+		items = append(items, map[string]any{"at": n.TimeCreated, "subject": subject, "text": cutRunes(text, 500),
+			"url": n.ContextURL, "reminder": sdo.IsReminderNotification(n)})
+	}
+	return map[string]any{"items": items}, nil
+}
+
+// ---------- владельцу: статус и действия ----------
+
+type statusRow struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+	Tone  string `json:"tone,omitempty"` // ok, bad
+}
+
+type statusGroup struct {
+	Title string      `json:"title"`
+	Rows  []statusRow `json:"rows"`
+}
+
+func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error) {
+	loc := b.cfg.Location
+	now := b.now()
+	at := func(t time.Time) string {
+		if t.IsZero() {
+			return "ещё не было"
+		}
+		return t.In(loc).Format("02.01 15:04")
+	}
+	backups := b.store.Backups()
+	var groups []statusGroup
+	b.store.View(func(s *storage.State) {
+		sess := statusRow{"Сессия СДО", "работает", "ok"}
+		if !b.hasSession() {
+			sess = statusRow{"Сессия СДО", "не задана", "bad"}
+		} else if s.SessionDead {
+			sess = statusRow{"Сессия СДО", "истекла", "bad"}
+		}
+		sso := statusRow{"Автоперезаход", "не подключён", ""}
+		if b.sdo.SSO() != "" {
+			sso = statusRow{"Автоперезаход", "включён", "ok"}
+			if s.SSODead {
+				sso = statusRow{"Автоперезаход", "сессия SSO истекла", "bad"}
+			}
+		}
+		accessRows := []statusRow{sess, sso}
+		if exp := sdo.SSOExpiry(b.sdo.SSO()); !exp.IsZero() && !s.SSODead {
+			accessRows = append(accessRows, statusRow{"SSO действует до", at(exp), ""})
+		}
+		if !s.LastRelogin.IsZero() {
+			accessRows = append(accessRows, statusRow{"Последний перезаход", at(s.LastRelogin), ""})
+		}
+
+		future, acts := 0, 0
+		for _, d := range s.Deadlines {
+			if d.Time > now.Unix() {
+				future++
+			}
+		}
+		for _, c := range s.Courses {
+			acts += len(c.Activities)
+		}
+		checks := []statusRow{
+			{fmt.Sprintf("Дедлайны · впереди %d", future), at(s.LastDeadlineCheck), ""},
+			{fmt.Sprintf("Курсы · %d, элементов %d", len(s.Courses), acts), at(s.LastCoursesCheck), ""},
+			{fmt.Sprintf("Оценки · курсов %d", len(s.Grades)), at(s.LastGradesCheck), ""},
+			{fmt.Sprintf("Расписание · пар %d", len(s.Lessons)), at(s.LastScheduleCheck), ""},
+		}
+
+		chat := []statusRow{{"ID чата группы", "не задан", "bad"}}
+		if b.cfg.GroupChatID != 0 {
+			pin := statusRow{"Закреп", "ещё не создан", ""}
+			if s.PinnedID != 0 && s.PinnedChat == b.cfg.GroupChatID {
+				pin = statusRow{"Закреп", "обновляется", "ok"}
+				if s.PinWarned {
+					pin = statusRow{"Закреп", "нет права закреплять", "bad"}
+				}
+			}
+			chat = []statusRow{{"ID чата группы", strconv.FormatInt(b.cfg.GroupChatID, 10), ""}, pin}
+		}
+		if q := b.quietText(); q != "" {
+			chat = append(chat, statusRow{"Тихие часы", q, ""}, statusRow{"Отложено до утра", strconv.Itoa(len(s.Queued)), ""})
+		}
+
+		work := []statusRow{}
+		if !b.started.IsZero() {
+			work = append(work, statusRow{"Без перезапуска", humanLeft(now.Sub(b.started)), ""})
+		}
+		if s.LastDownFrom.IsZero() {
+			work = append(work, statusRow{"Последний перерыв", "не было", ""})
+		} else {
+			work = append(work, statusRow{"Последний перерыв", downSpan(s.LastDownFrom, s.LastDownTo, loc), ""})
+		}
+		if len(backups) > 0 {
+			work = append(work, statusRow{"Резервные копии", fmt.Sprintf("%d, последняя %s", len(backups), backupDate(backups[len(backups)-1])), ""})
+		}
+
+		groups = []statusGroup{{"Доступ", accessRows}, {"Последние проверки", checks}, {"Чат группы", chat}, {"Работа бота", work}}
+		if len(s.LastErrors) > 0 {
+			var rows []statusRow
+			for k, v := range s.LastErrors {
+				rows = append(rows, statusRow{k, v, "bad"})
+			}
+			sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
+			groups = append([]statusGroup{{"Ошибки", rows}}, groups...)
+		}
+	})
+	return map[string]any{"groups": groups}, nil
+}
+
+// apiReport — недельный отчёт на текущий момент; счётчики не сбрасывает.
+func (b *Bot) apiReport(context.Context, *http.Request, webapp.User) (any, error) {
+	now := b.now()
+	var week storage.WeekStats
+	b.store.View(func(s *storage.State) {
+		week = s.Week
+		week.Checks, week.Errors = maps.Clone(s.Week.Checks), maps.Clone(s.Week.Errors)
+		if week.Since.IsZero() {
+			week.Since = s.LastWeeklyReport
+		}
+	})
+	if week.Since.IsZero() {
+		week.Since = now
+	}
+	return map[string]string{"html": b.weeklyReportText(week, now)}, nil
+}
+
+func (b *Bot) apiCheck(context.Context, *http.Request, webapp.User) (any, error) {
+	b.triggerCheck()
+	return map[string]string{"html": "Проверка запущена. Обычно занимает пару минут."}, nil
+}
+
+// result превращает ответ для чата в ответ API: успех — сообщение, неудача — ошибка.
+func result(text string, ok bool) (any, error) {
+	if !ok {
+		return nil, apiErr{http.StatusUnprocessableEntity, plainText(text)}
+	}
+	return map[string]string{"html": text}, nil
+}
+
+func (b *Bot) apiPin(ctx context.Context, _ *http.Request, _ webapp.User) (any, error) {
+	return result(b.repin(ctx))
+}
+
+func (b *Bot) apiCookie(ctx context.Context, r *http.Request, _ webapp.User) (any, error) {
+	var in struct {
+		Value string `json:"value"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	value := normSession(in.Value)
+	if value == "" {
+		return nil, apiErr{http.StatusBadRequest, "Вставь значение cookie MoodleSession."}
+	}
+	if problem := b.applyCookie(ctx, value); problem != "" {
+		return result(problem, false)
+	}
+	return result("✅ Сессия СДО работает. Запускаю проверку.", true)
+}
+
+func (b *Bot) apiSSO(ctx context.Context, r *http.Request, _ webapp.User) (any, error) {
+	var in struct {
+		Value string `json:"value"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	value := sdo.ParseSSOValue(in.Value)
+	if value == "" {
+		return nil, apiErr{http.StatusBadRequest, "Вставь значение cookie KEYCLOAK_IDENTITY."}
+	}
+	return result(b.applySSO(ctx, value))
+}

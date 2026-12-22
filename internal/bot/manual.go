@@ -169,6 +169,19 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, "❌ "+esc(err.Error())+"\n\n"+addHelp)
 		return
 	}
+	d := b.saveManual(when, course, name, userName(m.From))
+	line := deadlineLine(&d, b.cfg.Location, b.now())
+	n := -d.ID
+	b.replyKB(m, fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню вместе с остальными.", n, line),
+		keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
+	if m.Chat.ID != b.cfg.GroupChatID { // в группе ответ на /add и так всем виден
+		b.announceManual(ctx, &d)
+	}
+	b.updatePinned(ctx)
+}
+
+// saveManual записывает свой дедлайн в состояние и возвращает его копию.
+func (b *Bot) saveManual(when time.Time, course, name, by string) storage.Deadline {
 	if course == "" {
 		course = "Своё"
 	}
@@ -176,20 +189,17 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 	b.store.Update(func(s *storage.State) {
 		s.ManualSeq++
 		d = storage.Deadline{ID: -int64(s.ManualSeq), Name: name, Kind: manualKind, Course: course,
-			Time: when.Unix(), Sent: map[string]bool{}, AddedBy: userName(m.From)}
+			Time: when.Unix(), Sent: map[string]bool{}, AddedBy: by}
 		markPassed(&d, b.now())
 		c := d
 		s.Deadlines[manualKey(s.ManualSeq)] = &c
 	})
-	line := deadlineLine(&d, b.cfg.Location, b.now())
-	n := -d.ID
-	b.replyKB(m, fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню вместе с остальными.", n, line),
-		keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
-	if m.Chat.ID != b.cfg.GroupChatID { // в группе ответ на /add и так всем виден
-		b.postGroup(ctx, fmt.Sprintf("✍️ <b>Новый дедлайн</b> (добавил(а) %s)\n\n%s", esc(d.AddedBy), line),
-			keyboard(row(btn("📋 Все дедлайны", "dl"))))
-	}
-	b.updatePinned(ctx)
+	return d
+}
+
+func (b *Bot) announceManual(ctx context.Context, d *storage.Deadline) {
+	b.postGroup(ctx, fmt.Sprintf("✍️ <b>Новый дедлайн</b> (добавил(а) %s)\n\n%s", esc(d.AddedBy), deadlineLine(d, b.cfg.Location, b.now())),
+		keyboard(row(btn("📋 Все дедлайны", "dl"))))
 }
 
 func manualKey(n int) string { return "m" + strconv.Itoa(n) }

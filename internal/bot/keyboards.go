@@ -309,6 +309,10 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		return
 	}
 
+	if data == "menu" && b.appEnabled() {
+		answer = b.editWithApp(cq.Message, sc)
+		return
+	}
 	edit := tgbotapi.NewEditMessageText(cq.Message.Chat.ID, cq.Message.MessageID, sc.text)
 	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true

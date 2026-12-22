@@ -37,6 +37,15 @@ func (b *Bot) cmdSSO(ctx context.Context, m *tgbotapi.Message) {
 		return
 	}
 
+	text, ok := b.applySSO(ctx, value)
+	if ok {
+		text += "\n\nСообщение с cookie удалено."
+	}
+	b.reply(m, text)
+}
+
+// applySSO проверяет и сохраняет cookie SSO. Возвращает ответ пользователю и получилось ли.
+func (b *Bot) applySSO(ctx context.Context, value string) (string, bool) {
 	old := b.sdo.SSO()
 	b.sdo.SetSSO(value)
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -44,11 +53,9 @@ func (b *Bot) cmdSSO(ctx context.Context, m *tgbotapi.Message) {
 	if err := b.sdo.SSOPing(checkCtx); err != nil {
 		b.sdo.SetSSO(old)
 		if errors.Is(err, sdo.ErrSSOExpired) {
-			b.reply(m, "❌ С этой cookie SSO не пускает. Проверь, что скопировал значение <code>KEYCLOAK_IDENTITY</code> целиком и что вход в СДО в том окне прошёл.")
-		} else {
-			b.reply(m, "❌ Не удалось проверить SSO: "+esc(err.Error()))
+			return "❌ С этой cookie SSO не пускает. Проверь, что скопировал значение <code>KEYCLOAK_IDENTITY</code> целиком и что вход в СДО в том окне прошёл.", false
 		}
-		return
+		return "❌ Не удалось проверить SSO: " + esc(err.Error()), false
 	}
 	b.store.Update(func(s *storage.State) {
 		s.SSOIdentity = b.sdo.SSO()
@@ -57,7 +64,7 @@ func (b *Bot) cmdSSO(ctx context.Context, m *tgbotapi.Message) {
 		s.LastSSOCheck = time.Now()
 	})
 
-	text := "✅ SSO подключена, сообщение с cookie удалено."
+	text := "✅ SSO подключена."
 	if exp := sdo.SSOExpiry(b.sdo.SSO()); !exp.IsZero() {
 		text += "\nСессия SSO действует примерно до <b>" + exp.In(b.cfg.Location).Format("02.01.2006 15:04") + "</b> — накануне напомню."
 	}
@@ -74,8 +81,8 @@ func (b *Bot) cmdSSO(ctx context.Context, m *tgbotapi.Message) {
 			text += "\n\n⚠️ Зайти в СДО через SSO сейчас не получилось. Попробую позже, а пока можно прислать /cookie."
 		}
 	}
-	b.reply(m, text)
 	b.triggerCheck()
+	return text, true
 }
 
 // tryRelogin пробует зайти в СДО заново через SSO. true — новая сессия СДО готова и сохранена.

@@ -32,3 +32,13 @@ func TestJitterSetting(t *testing.T) {
 		}
 	}
 }
+
+func TestWebAppURL(t *testing.T) {
+	t.Setenv("TELEGRAM_TOKEN", "x")
+	for v, ok := range map[string]bool{"": true, "https://bot.example.ts.net": true, "http://bot.example": false, "bot.example": false} {
+		t.Setenv("WEBAPP_URL", v)
+		if c, err := Load("нет-такого-файла"); (err == nil) != ok || ok && c.WebAppURL != v {
+			t.Errorf("WEBAPP_URL=%q: %v", v, err)
+		}
+	}
+}

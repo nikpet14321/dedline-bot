@@ -4,6 +4,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,6 +39,11 @@ type Config struct {
 	// Тихие часы для чата группы (минуты от полуночи). QuietFrom == QuietTo — выключены.
 	QuietFrom, QuietTo int
 
+	// Telegram Mini App. WebAppURL пустой — приложение выключено.
+	WebAppURL    string // публичный https-адрес, по которому Telegram открывает приложение
+	WebAppListen string // где слушать на этой машине (наружу выводит туннель или прокси)
+	WebAppLink   string // прямая ссылка t.me/бот/приложение для кнопки в группе (необязательно)
+
 	Location *time.Location
 }
 
@@ -55,9 +61,18 @@ func Load(envFile string) (*Config, error) {
 		ScheduleURL:   strings.TrimRight(get("SCHEDULE_URL", "https://schedule-of.mirea.ru"), "/"),
 		ScheduleGroup: strings.TrimSpace(os.Getenv("SCHEDULE_GROUP")),
 		StateFile:     get("STATE_FILE", "state.json"),
+		WebAppURL:     get("WEBAPP_URL", ""),
+		WebAppListen:  get("WEBAPP_LISTEN", "127.0.0.1:8080"),
+		WebAppLink:    get("WEBAPP_LINK", ""),
 	}
 	if c.TelegramToken == "" {
 		return nil, fmt.Errorf("не задан TELEGRAM_TOKEN")
+	}
+
+	for key, v := range map[string]string{"WEBAPP_URL": c.WebAppURL, "WEBAPP_LINK": c.WebAppLink} {
+		if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Host == "") {
+			return nil, fmt.Errorf("%s: нужен адрес вида https://…, получено %q", key, v)
+		}
 	}
 
 	var err error

@@ -94,6 +94,13 @@ type QueuedMsg struct {
 	At   time.Time       `json:"at"`
 }
 
+// FeedItem — сообщение бота для ленты событий в приложении (HTML в разметке Telegram).
+type FeedItem struct {
+	At    time.Time `json:"at"`
+	Text  string    `json:"text"`
+	Admin bool      `json:"admin,omitempty"` // ушло владельцу в личку, а не в группу
+}
+
 type State struct {
 	MoodleSession string `json:"moodle_session"`
 	SessionDead   bool   `json:"session_dead"` // о протухшей сессии уже предупредили
@@ -139,6 +146,11 @@ type State struct {
 	NotifSeen int64 `json:"notif_seen,omitempty"`
 	// Номер последнего своего дедлайна (/add). Ключ в Deadlines — "m<номер>", ID — минус номер.
 	ManualSeq int `json:"manual_seq,omitempty"`
+
+	// Последние сообщения бота — для ленты в приложении.
+	Feed []FeedItem `json:"feed,omitempty"`
+	// Адрес приложения, на который сейчас настроена кнопка меню бота.
+	MenuButtonURL string `json:"menu_button_url,omitempty"`
 
 	// Аптайм: когда бот последний раз был жив и последний перерыв в работе.
 	LastAlive    time.Time `json:"last_alive,omitempty"`
