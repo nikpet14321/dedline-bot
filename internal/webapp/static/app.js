@@ -1083,11 +1083,12 @@ async function live() {
 function openSheet(...kids) {
   const s = $('#sheet');
   s.replaceChildren(...kids.flat().filter(Boolean));
+  pullReset();
   s.scrollTop = 0;
   if (!s.open) s.showModal();
   syncBack();
 }
-function closeSheet() { const s = $('#sheet'); if (s.open) s.close(); }
+function closeSheet() { const s = $('#sheet'); if (s.open) s.close(); pullReset(); }
 
 // act блокирует кнопку на время действия и показывает ошибку рядом с ней.
 async function act(button, fn) {
@@ -1165,7 +1166,10 @@ function backButton() {
 function syncBack() {
   if (!atLeast('6.1')) return;
   document.body.classList.add('native-back');
-  if (S.sub || $('#sheet').open) tg.BackButton.show(); else tg.BackButton.hide();
+  const open = $('#sheet').open;
+  if (S.sub || open) tg.BackButton.show(); else tg.BackButton.hide();
+  // Пока открыта шторка, свайп вниз закрывает её, а не сворачивает всё приложение.
+  if (atLeast('7.7') && tg.isVerticalSwipesEnabled === open) { if (open) tg.disableVerticalSwipes(); else tg.enableVerticalSwipes(); }
 }
 
 let renderNo = 0;
@@ -1319,6 +1323,67 @@ $('#view').addEventListener('touchend', (e) => {
   dragEnd(true);
 });
 $('#view').addEventListener('touchcancel', () => dragEnd(false));
+
+// Шторку можно закрыть, потянув вниз за любое место, если её содержимое не прокручено.
+let pull = null;
+
+function pullTo(y) {
+  const s = $('#sheet');
+  s.style.transform = y > 0 ? `translateY(${y}px)` : '';
+  s.style.setProperty('--fade', y > 0 ? Math.max(0, 1 - y / s.offsetHeight).toFixed(3) : 1);
+}
+function pullReset() {
+  pull = null;
+  $('#sheet').getAnimations().forEach((an) => an.cancel());
+  pullTo(0);
+}
+function pullEnd(commit) {
+  const p = pull, s = $('#sheet');
+  pull = null;
+  if (!p || !p.on || !s.open) return;
+  const close = commit && (p.dy > s.offsetHeight * 0.3 || (p.dy > 24 && p.speed > 0.4));
+  if (close) buzz();
+  if (!moves()) { if (close) closeSheet(); else pullTo(0); return; }
+  const from = { transform: `translateY(${p.dy}px)` };
+  if (close) {
+    pullTo(s.offsetHeight); // затемнение и шторка уже не вернутся, пока идёт анимация
+    animate(s, [from, { transform: `translateY(${s.offsetHeight}px)` }], 200).onfinish = closeSheet;
+  } else {
+    pullTo(0);
+    animate(s, [from, { transform: 'none' }], 240);
+  }
+}
+
+$('#sheet').addEventListener('touchstart', (e) => {
+  if (pull) { pullEnd(false); return; } // второй палец отменяет жест
+  const s = e.currentTarget, { clientX, clientY } = e.touches[0];
+  // Поле с текстом прокручивается и растягивается само.
+  if (e.touches.length !== 1 || s.scrollTop > 0 || clientY < s.getBoundingClientRect().top || e.target.closest('textarea')) return;
+  pull = { x: clientX, y: clientY, lastY: clientY, lastT: e.timeStamp, dy: 0, speed: 0, on: false };
+}, { passive: true });
+$('#sheet').addEventListener('touchmove', (e) => {
+  if (!pull) return;
+  const { clientX, clientY } = e.touches[0], dy = clientY - pull.y;
+  if (!pull.on) {
+    if (dy <= 0 || Math.abs(clientX - pull.x) > dy) { pull = null; return; } // это прокрутка или движение вбок
+    if (e.cancelable) e.preventDefault(); // иначе браузер заберёт жест себе
+    if (dy < 6) return;
+    pull.on = true;
+    pull.y = clientY;
+    e.currentTarget.getAnimations().forEach((an) => an.cancel());
+  }
+  if (e.cancelable) e.preventDefault();
+  const dt = e.timeStamp - pull.lastT;
+  if (dt > 0) pull.speed = pull.speed * 0.4 + ((clientY - pull.lastY) / dt) * 0.6;
+  pull.lastY = clientY; pull.lastT = e.timeStamp;
+  pull.dy = Math.max(0, clientY - pull.y);
+  pullTo(pull.dy);
+}, { passive: false });
+$('#sheet').addEventListener('touchend', (e) => {
+  if (pull && e.timeStamp - pull.lastT > 80) pull.speed = 0;
+  pullEnd(true);
+});
+$('#sheet').addEventListener('touchcancel', () => pullEnd(false));
 
 $('#sheet').addEventListener('click', (e) => { if (e.target === e.currentTarget && e.offsetY < 0) closeSheet(); });
 $('#sheet').addEventListener('close', () => { document.body.append($('#toast')); syncBack(); });

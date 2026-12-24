@@ -351,7 +351,7 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border-radius
 }
 #sheet::before { content: ""; position: absolute; top: 9px; left: 50%; width: 40px; height: 5px; margin-left: -20px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 24%, transparent); }
 #sheet[open] { animation: up .3s var(--ease); }
-#sheet::backdrop { background: rgb(6 10 18 / .42); }
+#sheet::backdrop { background: rgb(6 10 18 / .42); opacity: var(--fade, 1); }
 #sheet h2 { font-size: 22px; line-height: 1.22; letter-spacing: -.015em; margin-bottom: 4px; }
 #sheet .sub { color: var(--muted); margin-bottom: 16px; }
 #sheet .btn { margin-top: 10px; }
