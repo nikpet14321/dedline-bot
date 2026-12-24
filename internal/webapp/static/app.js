@@ -302,7 +302,7 @@ const hasDays = (from, n, w = group) => Array.from({ length: n }, (_, i) => w.da
 // Прошлые данные на устройстве: с ними приложение открывается сразу, а свежие догружаются следом.
 // Оценки, курсы и уведомления сюда не попадают.
 // Номер в CACHE меняй, когда меняется состав state: иначе новый код получит старые данные.
-const CACHE = 'cache-2', CACHE_DAYS = 5;
+const CACHE = 'cache-4', CACHE_DAYS = 5;
 const userId = (() => { try { return JSON.parse(new URLSearchParams(initData).get('user')).id; } catch { return 0; } })();
 
 function saveCache() {
@@ -338,15 +338,14 @@ async function refresh(redraw = true) {
 }
 
 // sync обновляет данные в фоне. Если не вышло, прошлые остаются с пометкой.
-let syncing = false;
-async function sync() {
-  if (syncing) return;
-  syncing = true;
+let syncing = null;
+const sync = () => (syncing ||= load());
+async function load() {
   document.body.classList.add('sync');
   try { await refresh(false); } catch (e) {
     S.syncError = e.message;
     if (!S.sub && !drag) render();
-  } finally { syncing = false; document.body.classList.remove('sync'); }
+  } finally { syncing = null; document.body.classList.remove('sync'); }
 }
 
 // ---------- общие куски ----------
@@ -608,19 +607,22 @@ function deadlineForm(d) {
   } }, t)));
   say();
   // Своими словами: ИИ заполняет поля ниже, человек проверяет и добавляет сам.
-  const said = !d && S.data.ai && h('div.said', h('label.field', h('span', 'Своими словами'), h('input', { name: 'said', maxlength: 500, placeholder: 'В пятницу реферат по физике', autocomplete: 'off', enterkeyhint: 'done',
+  const saidLeft = !d && S.data.ai && leftNote('said', 'таких дедлайнов');
+  const said = saidLeft && h('div.said', h('label.field', h('span', 'Своими словами'), h('input', { name: 'said', maxlength: 500, placeholder: 'В пятницу реферат по физике', autocomplete: 'off', enterkeyhint: 'done',
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); said.querySelector('.btn').click(); } } })),
     h('p.err', { role: 'alert' }),
     h('button.btn.plain', { type: 'button', onclick: (e) => act(e.currentTarget, async () => {
       const el = e.target.form.elements, text = el.said.value.trim();
       if (!text) throw new Error('Напиши, что и когда сдать.');
-      const r = await api('deadlines/parse', { text });
+      let r;
+      try { r = await api('deadlines/parse', { text }); } catch (err) { saidLeft.reload(); throw err; }
+      saidLeft.set(r.left);
       date.value = r.date;
       for (const k of ['name', 'course', 'clock']) el[k].value = r[k];
       buzz('success');
       toast('Заполнил. Проверь поля и нажми «Добавить».');
     }) }, 'Заполнить поля'),
-    h('p.note', 'Текст разберёт ИИ, это внешний сервис.'));
+    h('p.note', 'Текст разберёт ИИ, это внешний сервис.'), saidLeft.el);
   const quick = [['Завтра', 1], ['Через 3 дня', 3], ['Через неделю', 7]];
   openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
@@ -798,7 +800,8 @@ function viewMore() {
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
       actionRow('Закрепить список в группе', 'Отправит новое сообщение и закрепит его', 'pin'))),
-    h('section', h('div.list', h('button.row', { onclick: () => copy(String(u.id)) }, h('span', 'Твой Telegram ID', h('small', 'Нажми, чтобы скопировать')), h('span.v.num', String(u.id))))),
+    h('section', h('div.list', h('button.row', { onclick: () => copy(String(u.id)) }, h('span', 'Твой Telegram ID', h('small', 'Нажми, чтобы скопировать')), h('span.v.num', String(u.id))),
+      h('div.row', h('span', 'Версия бота', S.data.built && h('small', 'Собрана ' + S.data.built)), h('span.v.num', S.data.version)))),
   ];
 }
 
@@ -893,11 +896,25 @@ async function pageTeacher() {
 
 // ---------- вопросы ИИ ----------
 
+// Сколько обращений к ИИ осталось сегодня: kind – ask или said. Число могло измениться в личке, поэтому при открытии
+// оно обновляется, а вчерашнее не показывается.
+function leftNote(kind, what) {
+  const el = h('p.note.quota', { role: 'status' });
+  const draw = () => {
+    const n = S.data[kind + 'Left'], limit = S.data[kind + 'Limit'];
+    el.textContent = !limit || keyOf(Math.floor(S.loadedAt / 1000) + S.skew) !== today() ? '' : n ? 'Сегодня осталось ' + what + ': ' + n + ' из ' + limit + '.' : 'На сегодня запросы к ИИ закончились.';
+  };
+  const reload = () => sync().then(draw);
+  draw(); reload();
+  // set – новое число из ответа. Без него спрашиваем у бота: неудачный запрос тоже мог потратиться.
+  return { el, reload, set: (n) => { S.data[kind + 'Left'] = n; draw(); } };
+}
+
 const ASK = ['Когда следующая физика?', 'Что сдать на этой неделе?', 'Есть ли завтра окна?'];
 const asked = []; // вопросы с этого запуска: на устройстве и на сервере переписка не хранится
 
 function pageAsk() {
-  const talk = h('div.talk', { 'aria-live': 'polite' }), box = h('input', { name: 'text', required: true, maxlength: 500, autocomplete: 'off', enterkeyhint: 'send', placeholder: ASK[0], 'aria-label': 'Вопрос' });
+  const talk = h('div.talk', { 'aria-live': 'polite' }), box = h('input', { name: 'text', required: true, maxlength: 500, autocomplete: 'off', enterkeyhint: 'send', placeholder: ASK[0], 'aria-label': 'Вопрос' }), left = leftNote('ask', 'вопросов');
   const draw = () => talk.replaceChildren(...asked.flatMap((a) => [h('article.msg.own', h('small', 'Ты'), h('p', a.q)), h('article.msg', h('small', 'ИИ'), h('p', a.text || 'Думаю…'), a.note && h('small.after', a.note))]));
   const form = h('form', { onsubmit: (e) => {
     e.preventDefault();
@@ -906,14 +923,14 @@ function pageAsk() {
     act(form.querySelector('.btn'), async () => {
       const a = { q };
       asked.push(a); draw(); box.value = '';
-      try { const r = await api('ask', { text: q }); a.text = r.answer; a.note = r.note; buzz('success'); } catch (err) {
-        asked.splice(asked.indexOf(a), 1); box.value ||= q; throw err;
+      try { const r = await api('ask', { text: q }); a.text = r.answer; a.note = r.note; left.set(r.left); buzz('success'); } catch (err) {
+        asked.splice(asked.indexOf(a), 1); box.value ||= q; left.reload(); throw err;
       } finally { draw(); }
     });
-  } }, h('label.field', box), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Спросить'));
+  } }, h('label.field', box), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Спросить'), left.el);
   draw();
   return [talk, form, h('div.quick.asks', ASK.map((q) => h('button', { onclick: () => { box.value = q; form.requestSubmit(); } }, q))),
-    h('p.note.bar', 'Вопрос, расписание и общие дедлайны уйдут внешнему сервису, без имени. Личные дедлайны туда не попадут. Прошлых вопросов ИИ не помнит, поэтому пиши каждый целиком.' + (S.data.askLimit ? ' Можно до ' + S.data.askLimit + ' вопросов в день.' : ''))];
+    h('p.note.bar', 'Вопрос, расписание и общие дедлайны уйдут внешнему сервису, без имени. Личные дедлайны туда не попадут. Прошлых вопросов ИИ не помнит, поэтому пиши каждый целиком.')];
 }
 
 // ---------- личные уведомления ----------
@@ -1357,6 +1374,7 @@ async function pageTicket() {
   const draw = arg.draw = () => {
     const t = ticketOf(S.pages.tickets || info, arg);
     if (!t) return;
+    if (!owner) readNews(t);
     if (!owner && t.unread) { // ответ на экране — больше не новый
       t.unread = false;
       S.data.unread = Math.max(0, S.data.unread - 1);
@@ -1398,14 +1416,14 @@ function setTickets(info) {
   drawTabs();
 }
 
-// live проверяет, нет ли новых сообщений: на экранах обращений раз в 3 секунды, на остальных — раз в 30, ради счётчика.
+// live проверяет, нет ли новых сообщений: на экранах обращений раз в 3 секунды, на остальных — раз в 10, ради счётчика и плашки об ответе.
 const TICKET_PAGES = ['ticket', 'support', 'ideas', 'inbox', 'archive'];
 let liveAt = 0, liveBusy = false;
 async function live() {
   if (liveBusy || document.hidden || !S.data || Date.now() < liveAt) return;
   liveBusy = true;
   const had = S.pages.tickets;
-  let pause = 30e3;
+  let pause = 10e3;
   try {
     const r = await api('tickets' + (had && had.rev ? '?rev=' + enc(had.rev) : ''));
     if (TICKET_PAGES.includes(S.sub)) pause = 0;
@@ -1418,6 +1436,57 @@ async function live() {
   } catch { pause = 15e3; } // нет связи: не долбим бота
   liveAt = Date.now() + pause;
   liveBusy = false;
+}
+
+// ---------- плашка об ответе ----------
+
+// Бот пишет об ответе и в личку, и тогда сервер считает его прочитанным. Поэтому, что человек уже видел именно
+// в приложении, помнит само устройство: по каждому обращению — время последнего ответа, статус идеи и голосование.
+const NEWS = 'news', NO_NEWS = [0, 'new', false];
+let known = null, newsTimer, newsId = 0;
+try { const c = JSON.parse(localStorage.getItem(NEWS)); if (c.id === userId) known = c.list; } catch {}
+
+// Ответ ИИ считаем новостью, только если его ещё не видели: в личке он приходит сразу на вопрос.
+const newsMsg = (t) => t.msgs.findLast((m) => m.from === 'owner' || m.from === 'ai' && t.unread);
+const newsOf = (t) => [newsMsg(t)?.at || 0, t.kind === 'idea' ? t.status : 'new', !!t.poll];
+function saveKnown(list) {
+  known = list;
+  try { localStorage.setItem(NEWS, JSON.stringify({ id: userId, list })); } catch {}
+}
+function hideNews() { clearTimeout(newsTimer); newsId = 0; $('#news').classList.remove('show'); }
+// readNews — обращение открыто, плашка о нём не нужна.
+function readNews(t) {
+  if (known) saveKnown({ ...known, [t.id]: newsOf(t) });
+  if (newsId === t.id) hideNews();
+}
+
+function checkNews() {
+  const info = S.pages.tickets;
+  if (!info || document.hidden || $('#sheet').open) return; // шторку с недописанным текстом не перебиваем, покажем после неё
+  const list = {}, fresh = [];
+  let changed = !known;
+  for (const t of info.mine) {
+    const is = list[t.id] = newsOf(t), was = known ? known[t.id] || NO_NEWS : t.unread ? NO_NEWS : is; // первый запуск: о старых ответах молчим
+    const reply = is[0] > was[0], state = is[1] !== was[1] || is[2] && !was[2];
+    if (reply || state) fresh.push({ t, reply });
+    changed ||= String(is) !== String(was) || !known[t.id];
+  }
+  if (changed) saveKnown(list);
+  if (!fresh.length) return;
+  showNews(fresh.reduce((a, b) => (b.t.updated > a.t.updated ? b : a)), fresh.length - 1);
+}
+
+function showNews({ t, reply }, more) {
+  const m = reply && newsMsg(t);
+  const title = m ? (m.from === 'ai' ? 'ИИ ответил' : 'Тебе ответили') + (t.kind === 'idea' ? ' в\u00a0предложке' : ' в\u00a0поддержке') : ticketName(t) + (t.poll ? ' на голосовании' : ': ' + ticketStage(t));
+  newsId = t.id;
+  $('#news').replaceChildren(
+    h('button.open', { onclick: () => { hideNews(); openTicket(t); } }, h('b', title), h('span.two-lines', msgLine(m || t.msgs[0])), more > 0 && h('small', 'И ещё ' + count(more, 'обращение', 'обращения', 'обращений') + ' с новостями')),
+    h('button.x', { 'aria-label': 'Скрыть', onclick: hideNews }, '×'));
+  $('#news').classList.add('show');
+  clearTimeout(newsTimer);
+  newsTimer = setTimeout(hideNews, 12e3);
+  buzz('success');
 }
 
 // ---------- шторка и действия ----------
@@ -1738,13 +1807,14 @@ async function tick(maxAge = 5 * 60e3) {
   if (S.tab !== 'more') render();
 }
 setInterval(() => tick(), 30e3);
-setInterval(live, 3e3);
+const watch = () => live().then(checkNews);
+setInterval(watch, 3e3);
 document.addEventListener('visibilitychange', () => {
   // Вернулись из чата с ботом: возможно, только что прислали файл.
   if (!document.hidden && S.data && S.tab === 'files' && !S.sub && !$('#sheet').open) { forgetFiles(); render(); }
   tick(60e3);
   liveAt = 0;
-  live();
+  watch();
 });
 
 async function start() {

@@ -100,46 +100,48 @@ var (
 )
 
 // readFreeText понимает дедлайн из обычного текста. Простые записи («завтра Физика: реферат») разбирает сам,
-// остальное отдаёт ИИ.
-func (b *Bot) readFreeText(ctx context.Context, user int64, text string) (guess, error) {
+// остальное отдаёт ИИ. left — сколько таких дедлайнов осталось у человека, пустое — ИИ не понадобился.
+func (b *Bot) readFreeText(ctx context.Context, user int64, text string) (g guess, left quota, err error) {
 	text = clean(text)
 	now := b.now()
 	if utf8.RuneCountInString(text) > maxFreeText {
-		return guess{}, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов.", maxFreeText)}
+		return guess{}, left, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов.", maxFreeText)}
 	}
 	if when, course, name, err := parseAdd(text, now, b.cfg.Location); err == nil && (course != "" || !b.aiOn()) {
 		if s := matchSubject(b.fileSubjects(), course); s != "" {
 			course = s
 		}
-		return b.checkGuess(guess{user: user, when: when, course: course, name: name, at: now})
+		g, err = b.checkGuess(guess{user: user, when: when, course: course, name: name, at: now})
+		return g, left, err
 	}
 	switch {
 	case !whenRe.MatchString(text):
-		return guess{}, errNoDeadline
+		return guess{}, left, errNoDeadline
 	case secretRe.MatchString(text):
-		return guess{}, errSecretText
+		return guess{}, left, errSecretText
 	case !b.aiOn():
-		return guess{}, errNoAI
+		return guess{}, left, errNoAI
 	}
 	limit := b.parseLimit()
-	if err := b.countAI(user, "", limit, errParseLimit(limit)); err != nil {
-		return guess{}, err
+	if left, err = b.countAI(user, parseKind, limit, errParseLimit(limit)); err != nil {
+		return guess{}, left, err
 	}
 	subjects := b.fileSubjects()
 	answer, err := b.ai.Answer(ctx, []ai.Message{{Role: "system", Content: parsePrompt(now, subjects)}, {Role: "user", Content: text}})
 	if err != nil {
 		log.Printf("разбор дедлайна: %v", err)
-		return guess{}, errNoAI
+		return guess{}, left, errNoAI
 	}
 	g, ok := readGuess(answer, now)
 	if !ok {
-		return guess{}, errNoDeadline
+		return guess{}, left, errNoDeadline
 	}
 	if s := matchSubject(subjects, g.course); s != "" {
 		g.course = s
 	}
 	g.user, g.at = user, now
-	return b.checkGuess(g)
+	g, err = b.checkGuess(g)
+	return g, left, err
 }
 
 // checkGuess — те же правила, что у формы в приложении.
@@ -158,13 +160,9 @@ func (b *Bot) checkGuess(g guess) (guess, error) {
 
 // countAI учитывает обращение к ИИ или говорит, какой лимит закончился: свой у человека или общий на группу.
 // Считаем до обращения: неудачное тоже может стоить денег, а одновременные иначе обогнали бы лимит.
-// У дедлайнов (kind ""), вопросов (kind "ask") и поддержки (kind "support") счёт отдельный.
-func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error) {
-	day := b.now().Format(dateKey)
-	key := day + "|" + strconv.FormatInt(user, 10)
-	if kind != "" {
-		key += "|" + kind
-	}
+// У дедлайнов, вопросов и поддержки (kind) счёт отдельный.
+func (b *Bot) countAI(user int64, kind string, limit int, over error) (left quota, err error) {
+	day, key := b.now().Format(dateKey), b.aiKey(user, kind)
 	b.store.Update(func(s *storage.State) {
 		for k := range s.AIParsed {
 			if !strings.HasPrefix(k, day) {
@@ -178,9 +176,11 @@ func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error
 			err = errGroupLimit
 		default:
 			s.AIParsed[key]++
+			left = b.quotaIn(s, user, kind, limit)
+			left.warn = left.left == warnLeftAt && limit-s.AIParsed[key] == warnLeftAt
 		}
 	})
-	return err
+	return left, err
 }
 
 // aiUsed — сколько раз сегодня обращались к ИИ: в поддержке, с вопросами о расписании и для разбора дедлайнов. Вызывать под блокировкой состояния.
@@ -248,7 +248,7 @@ func (b *Bot) takeFreeText(ctx context.Context, m *tgbotapi.Message, text string
 	}
 	ask := b.aiOn() && isQuestion(text)
 	if !ask && !whenRe.MatchString(text) {
-		b.reply(m, freeHelp+askHint)
+		b.reply(m, freeHelp+askHint+b.quotaOf(m.From.ID, askKind, b.askLimit()).line()+b.quotaOf(m.From.ID, parseKind, b.parseLimit()).line())
 		return true
 	}
 	run := func() {
@@ -256,16 +256,19 @@ func (b *Bot) takeFreeText(ctx context.Context, m *tgbotapi.Message, text string
 			b.replyAsk(ctx, m, text)
 			return
 		}
-		g, err := b.readFreeText(ctx, m.From.ID, text)
+		g, left, err := b.readFreeText(ctx, m.From.ID, text)
+		defer b.warnLeft(ctx, m.From.ID, left) // после ответа
 		if err == errNoAI {
-			b.reply(m, "Не получилось разобрать текст. Добавь дедлайн командой:\n\n"+addHelp)
+			b.reply(m, "Не получилось разобрать текст. Добавь дедлайн командой:\n\n"+addHelp+left.line())
 			return
 		}
 		if err != nil {
-			b.reply(m, "❌ "+esc(err.Error()))
+			b.reply(m, "❌ "+esc(err.Error())+left.line())
 			return
 		}
-		b.replyScreen(m, b.guessScreen(g))
+		sc := b.guessScreen(g)
+		sc.text += left.line()
+		b.replyScreen(m, sc)
 	}
 	if !b.aiOn() {
 		run()
@@ -332,9 +335,10 @@ func (b *Bot) apiParseDeadline(ctx context.Context, r *http.Request, u webapp.Us
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	g, err := b.readFreeText(ctx, u.ID, in.Text)
+	g, left, err := b.readFreeText(ctx, u.ID, in.Text)
+	b.warnLeft(ctx, u.ID, left)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"date": g.when.Format("2006-01-02"), "clock": g.when.Format("15:04"), "course": g.course, "name": g.name}, nil
+	return map[string]any{"left": b.quotaOf(u.ID, parseKind, b.parseLimit()).left, "date": g.when.Format("2006-01-02"), "clock": g.when.Format("15:04"), "course": g.course, "name": g.name}, nil
 }
