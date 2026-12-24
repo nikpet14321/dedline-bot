@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -30,13 +31,13 @@ type Client struct {
 	http            *http.Client
 }
 
-// New собирает клиента. url — адрес API (https://…/v1), key можно не задавать для модели на своём сервере.
-func New(url, key, model string) *Client {
-	url = strings.TrimRight(url, "/")
-	if !strings.HasSuffix(url, "/chat/completions") {
-		url += "/chat/completions"
+// New собирает клиента. addr — адрес API (https://…/v1), key можно не задавать для модели на своём сервере.
+func New(addr, key, model string) *Client {
+	addr = strings.TrimRight(addr, "/")
+	if !strings.HasSuffix(addr, "/chat/completions") {
+		addr += "/chat/completions"
 	}
-	return &Client{url: url, key: key, model: model, http: &http.Client{
+	return &Client{url: addr, key: key, model: model, http: &http.Client{
 		Timeout: timeout,
 		// Ключ и текст вопроса уходят только на адрес из настроек.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -45,6 +46,11 @@ func New(url, key, model string) *Client {
 
 // Рассуждения некоторые модели присылают прямо в ответе.
 var thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
+
+func isYandex(u *url.URL) bool {
+	host := strings.ToLower(u.Hostname())
+	return strings.HasSuffix(host, ".yandex.net") || strings.HasSuffix(host, ".yandex.cloud")
+}
 
 // Answer отправляет переписку и возвращает ответ модели.
 func (c *Client) Answer(ctx context.Context, msgs []Message) (string, error) {
@@ -59,6 +65,9 @@ func (c *Client) Answer(ctx context.Context, msgs []Message) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	if c.key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.key)
+	}
+	if isYandex(req.URL) {
+		req.Header.Set("x-data-logging-enabled", "false") // иначе Яндекс сохраняет запросы у себя
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

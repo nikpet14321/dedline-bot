@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -46,6 +47,29 @@ func TestAnswer(t *testing.T) {
 		status, reply = code, `{"error":{"message":"bad key secret"}}`
 		if _, err := ask(srv.URL, "secret"); err == nil || strings.Contains(err.Error(), "secret") || path == "/other" {
 			t.Errorf("%d: %v %s", code, err, path)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Яндекс просим не сохранять запросы, остальным сервисам лишний заголовок не нужен.
+func TestYandexLogging(t *testing.T) {
+	for addr, want := range map[string]string{
+		"https://ai.api.cloud.yandex.net/v1":          "false",
+		"https://api.deepseek.com":                    "",
+		"https://ai.api.cloud.yandex.net.example.com": "",
+	} {
+		c, got := New(addr, "", "m1"), "не отправлен"
+		c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			got = r.Header.Get("x-data-logging-enabled")
+			return nil, errors.New("без сети")
+		})
+		c.Answer(context.Background(), nil)
+		if got != want {
+			t.Errorf("%s: %q", addr, got)
 		}
 	}
 }
