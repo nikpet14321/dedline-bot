@@ -29,8 +29,8 @@ func (b *Bot) touchAlive(ctx context.Context) {
 		s.LastAlive = now
 	})
 	if !from.IsZero() {
-		b.sendAdmin(ctx, fmt.Sprintf("🔌 Я снова на связи. Не работал %s (≈ %s): сервер был выключен или спал.\nНапоминания пришлю по текущим срокам, новое в СДО и расписании сейчас проверю.",
-			downSpan(from, now, b.cfg.Location), humanLeft(now.Sub(from))))
+		b.noticeOwner(ctx, tellDown, fmt.Sprintf("🔌 Я снова на связи. Не работал %s (≈ %s): сервер был выключен или спал.\nНапоминания пришлю по текущим срокам, новое в СДО и расписании сейчас проверю.",
+			downSpan(from, now, b.cfg.Location), humanLeft(now.Sub(from))), nil)
 	}
 }
 

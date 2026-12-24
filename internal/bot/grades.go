@@ -88,7 +88,7 @@ func (b *Bot) checkNotifications(ctx context.Context) {
 			fmt.Fprintf(&sb, "\n🔗 <a href=\"%s\">%s</a>", esc(n.ContextURL), esc(name))
 		}
 	}
-	b.sendAdmin(ctx, sb.String())
+	b.noticeOwner(ctx, tellBell, sb.String(), nil)
 }
 
 func clean(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -226,6 +226,6 @@ func (b *Bot) checkGrades(ctx context.Context) {
 	})
 	b.clearErr(ctx, "оценки", true)
 	if len(msgs) > 0 {
-		b.sendAdmin(ctx, "📊 <b>Оценки в СДО</b>\n\n"+strings.Join(msgs, "\n\n"))
+		b.noticeOwner(ctx, tellGrades, "📊 <b>Оценки в СДО</b>\n\n"+strings.Join(msgs, "\n\n"), nil)
 	}
 }

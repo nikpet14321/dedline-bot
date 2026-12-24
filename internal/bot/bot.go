@@ -75,7 +75,8 @@ type Bot struct {
 	from  topicRef     // из какой темы пришло сообщение, на которое отвечаем; только для цикла обновлений
 	moved atomic.Int64 // новый ID группы, если она стала супергруппой
 
-	settings atomic.Pointer[storage.Settings] // копия из состояния: права и тихие часы спрашивают и под его блокировкой
+	settingsMu sync.Mutex                       // настройки из приложения меняем по одной: проверка и запись не должны разойтись
+	settings   atomic.Pointer[storage.Settings] // копия из состояния: права и тихие часы спрашивают и под его блокировкой
 
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
@@ -348,6 +349,15 @@ func (b *Bot) sendAdminKB(ctx context.Context, text string, kb *tgbotapi.InlineK
 	b.sendKB(ctx, b.cfg.AdminID, text, kb)
 }
 
+// noticeOwner пишет владельцу то, что он может выключить в настройках. Выключенное остаётся в ленте приложения.
+func (b *Bot) noticeOwner(ctx context.Context, kind, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if b.muted(kind) {
+		b.addFeed(text, true)
+		return
+	}
+	b.sendAdminKB(ctx, text, kb)
+}
+
 // sendGroup пишет в общий чат. Пока чат не настроен — пишет админу, чтобы ничего не терялось.
 func (b *Bot) sendGroup(ctx context.Context, text string) {
 	b.sendGroupKB(ctx, text, nil)
@@ -530,9 +540,7 @@ func (b *Bot) helpText(admin bool) string {
 /chatid — ID этого чата
 /myid — твой Telegram ID` + appHelp + `
 
-В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час. О зачётах и экзаменах — за 7 дней, 3 дня и накануне.
-
-Домашку и материалы к экзаменам от старосты и зама скачивай через /files.` + ask + `
+` + b.groupHelp() + `Домашку и материалы к экзаменам от старосты и зама скачивай через /files.` + ask + `
 
 Или просто жми кнопки 👇`
 	if admin {

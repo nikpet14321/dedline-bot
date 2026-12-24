@@ -159,7 +159,21 @@ type TicketMsg struct {
 type Settings struct {
 	Editors *[]Editor       `json:"editors,omitempty"`
 	Quiet   *[2]int         `json:"quiet,omitempty"` // минуты от полуночи: с какого и до какого; одинаковые — выключены
-	Muted   map[string]bool `json:"muted,omitempty"` // какие сообщения не слать в группу
+	Muted   map[string]bool `json:"muted,omitempty"` // какие сообщения не слать в группу и владельцу
+
+	// За сколько напоминать в группе. Здесь только то, что отличается от обычного: отметка → включена.
+	Marks       map[string]bool `json:"marks,omitempty"`        // дедлайны: "7d", "3h"…
+	ExamMarks   map[int]bool    `json:"exam_marks,omitempty"`   // зачёты и экзамены, в днях
+	NightSilent bool            `json:"night_silent,omitempty"` // в тихие часы не слать в группу даже срочные напоминания
+
+	// 0 — обычное значение.
+	ExamHour     int `json:"exam_hour,omitempty"`     // с какого часа напоминать о зачётах и экзаменах
+	ScheduleDays int `json:"schedule_days,omitempty"` // на сколько дней вперёд писать об изменениях расписания
+
+	AIOff      bool `json:"ai_off,omitempty"`
+	AskLimit   int  `json:"ask_limit,omitempty"`   // вопросов ИИ на человека в день
+	ParseLimit int  `json:"parse_limit,omitempty"` // дедлайнов обычным текстом на человека в день
+	AILimit    int  `json:"ai_limit,omitempty"`    // обращений к ИИ на всю группу в день
 }
 
 // Notify — кому и о каких общих дедлайнах напоминать в личку.

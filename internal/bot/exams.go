@@ -129,15 +129,18 @@ func (b *Bot) examsScreen() screen {
 
 // ---------- напоминания ----------
 
-// За сколько дней напоминать о зачётах и экзаменах. О консультациях — только накануне.
-var examMarks = []int{7, 3, 1}
+// За сколько дней можно напоминать о зачётах и экзаменах. О консультациях — только накануне.
+var examMarks = []int{14, 7, 3, 2, 1}
 
-const examRemindHour = 9 // раньше не пишем, даже если тихие часы выключены
+// extraExamMark — отметки, которых нет, пока владелец их не включит.
+var extraExamMark = map[int]bool{14: true, 2: true}
 
-// examMark — какое напоминание пора отправить, если осталось days дней. 0 — ещё рано.
-func examMark(days int, kind string) (mark int) {
+const examRemindHour = 9 // раньше не пишем, даже если тихие часы выключены; владелец может поменять
+
+// examMark — какая отметка наступила последней, если осталось days дней. 0 — ещё ни одна. on — какие считать.
+func examMark(days int, kind string, on func(int) bool) (mark int) {
 	for _, m := range examMarks {
-		if days <= m && (kind != "консультация" || m == 1) {
+		if days <= m && on(m) && (kind != "консультация" || m == 1) {
 			mark = m
 		}
 	}
@@ -147,11 +150,13 @@ func examMark(days int, kind string) (mark int) {
 // remindExams пишет в группу о приближающихся зачётах и экзаменах: одним сообщением обо всех сразу.
 func (b *Bot) remindExams(ctx context.Context) {
 	now, loc := b.now(), b.cfg.Location
-	if b.quietNow() || now.Hour() < examRemindHour {
+	today := startOfDay(now)
+	// Если выбранный час попал на тихие часы, пишем сразу, как только они закончатся.
+	hour := b.examHour()
+	if b.quietNow() || now.Hour() < hour && !b.quietAt(today.Add(time.Duration(hour)*time.Hour)) {
 		return
 	}
 	lessons, _ := b.scheduleData()
-	today := startOfDay(now)
 	var due []block
 	b.store.Update(func(s *storage.State) {
 		for key := range s.ExamSent { // прошедшее больше не нужно
@@ -168,13 +173,16 @@ func (b *Bot) remindExams(ctx context.Context) {
 			var pending []storage.Lesson
 			for _, l := range bl.lessons {
 				t, title := splitType(l)
-				mark := examMark(int(startOfDay(bl.start).Sub(today).Hours()/24+0.5), t.name)
+				days := int(startOfDay(bl.start).Sub(today).Hours()/24 + 0.5)
 				key := bl.start.Format(dateKey) + "|" + t.name + "|" + title
-				if sent := s.ExamSent[key]; mark == 0 || sent != 0 && sent <= mark {
-					continue
+				sent := s.ExamSent[key]
+				// Запоминаем и выключенные отметки: иначе после включения пришло бы старое.
+				if passed := examMark(days, t.name, func(int) bool { return true }); passed != 0 && (sent == 0 || passed < sent) {
+					fresh[key] = passed
 				}
-				fresh[key] = mark
-				pending = append(pending, l)
+				if mark := examMark(days, t.name, b.examMarkOn); mark != 0 && (sent == 0 || mark < sent) {
+					pending = append(pending, l)
+				}
 			}
 			if len(pending) > 0 {
 				bl.lessons = pending

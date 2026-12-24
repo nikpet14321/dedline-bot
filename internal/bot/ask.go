@@ -61,7 +61,8 @@ func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note 
 	case !b.aiOn():
 		return "", "", errAskNoAI
 	}
-	if err := b.countAI(user, "ask", maxAskedPerDay, errAskLimit); err != nil {
+	limit := b.askLimit()
+	if err := b.countAI(user, "ask", limit, errAskLimit(limit)); err != nil {
 		return "", "", err
 	}
 	answer, err = b.ai.Answer(ctx, []ai.Message{{Role: "system", Content: b.askPrompt()}, {Role: "user", Content: text}})

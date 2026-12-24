@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,18 +18,32 @@ import (
 	"dedline-bot/internal/storage"
 )
 
-// Пороги напоминаний в общий чат.
-var reminders = []struct {
+// mark — отметка: за сколько до срока напомнить. name подставляется после «за».
+type mark struct {
 	key   string
 	d     time.Duration
 	title string
-}{
-	{"7d", 7 * 24 * time.Hour, "Осталась неделя"},
-	{"3d", 3 * 24 * time.Hour, "Осталось 3 дня"},
-	{"1d", 24 * time.Hour, "Остался 1 день"},
-	{"3h", 3 * time.Hour, "Осталось 3 часа"},
-	{"1h", time.Hour, "Остался 1 час"},
+	name  string
 }
+
+// allMarks — все отметки, от ранних к срочным. В группе владелец включает любые, см. settings.go.
+var allMarks = []mark{
+	{"14d", 14 * 24 * time.Hour, "Осталось 2 недели", "14 дней"},
+	{"7d", 7 * 24 * time.Hour, "Осталась неделя", "7 дней"},
+	{"3d", 3 * 24 * time.Hour, "Осталось 3 дня", "3 дня"},
+	{"2d", 2 * 24 * time.Hour, "Осталось 2 дня", "2 дня"},
+	{"1d", 24 * time.Hour, "Остался 1 день", "1 день"},
+	{"12h", 12 * time.Hour, "Осталось 12 часов", "12 часов"},
+	{"3h", 3 * time.Hour, "Осталось 3 часа", "3 часа"},
+	{"1h", time.Hour, "Остался 1 час", "1 час"},
+}
+
+// extraMark — отметки, которых в группе нет, пока владелец их не включит.
+var extraMark = map[string]bool{"14d": true, "2d": true, "12h": true}
+
+// reminders — отметки для личных дедлайнов и личных уведомлений. Их порядок менять нельзя:
+// в Notify.Sent записаны номера.
+var reminders = slices.DeleteFunc(slices.Clone(allMarks), func(m mark) bool { return extraMark[m.key] })
 
 // urgentReminder — напоминания, которые приходят и в тихие часы.
 var urgentReminder = map[string]bool{"3h": true, "1h": true}
@@ -39,7 +54,7 @@ func markPassed(d *storage.Deadline, now time.Time) {
 		d.Sent = map[string]bool{}
 	}
 	left := time.Unix(d.Time, 0).Sub(now)
-	for _, r := range reminders {
+	for _, r := range allMarks {
 		if left <= r.d {
 			d.Sent[r.key] = true
 		}
@@ -285,7 +300,7 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		for _, d := range removed {
 			sb.WriteString(deadlineLine(d, loc, now) + "\n")
 		}
-		b.sendAdmin(ctx, sb.String())
+		b.noticeOwner(ctx, tellRemoved, sb.String(), nil)
 	}
 }
 
@@ -297,34 +312,33 @@ type reminderItem struct {
 
 // takeReminders выбирает дедлайны, о которых пора напомнить, и отмечает это. Вызывать под блокировкой состояния.
 //
-// В тихие часы берём только срочные напоминания (за 3 часа и за 1 час).
-// Остальные не отмечаем отправленными — они уйдут утром с актуальным «осталось».
-func takeReminders(ds map[string]*storage.Deadline, now time.Time, quiet bool) []reminderItem {
+// marks — какие отметки включены. Наступившие выключенные тоже отмечаем: иначе после включения пришли бы старые.
+// Напоминания, для которых hold вернул true (ночь), не отмечаем — они уйдут утром с актуальным «осталось».
+func takeReminders(ds map[string]*storage.Deadline, marks []mark, now time.Time, hold func(key string) bool) []reminderItem {
 	var items []reminderItem
 	for _, d := range ds {
 		left := time.Unix(d.Time, 0).Sub(now)
 		if left <= 0 {
 			continue
 		}
-		// самый «срочный» наступивший порог
-		idx := -1
-		for i, r := range reminders {
-			if left <= r.d {
-				idx = i
+		key := "" // самая «срочная» наступившая отметка из включённых
+		for _, m := range marks {
+			if left <= m.d {
+				key = m.key
 			}
 		}
-		if idx < 0 {
+		if key != "" && hold(key) {
 			continue
 		}
-		if quiet && !urgentReminder[reminders[idx].key] {
-			continue
+		if key != "" && !d.Sent[key] {
+			// Напоминание могло задержаться, поэтому в заголовке — сколько осталось на самом деле.
+			i := len(allMarks) - 1
+			for left > allMarks[i].d {
+				i--
+			}
+			items = append(items, reminderItem{*d, allMarks[i].title, i})
 		}
-		if !d.Sent[reminders[idx].key] {
-			items = append(items, reminderItem{*d, reminders[idx].title, idx})
-		}
-		for i := 0; i <= idx; i++ {
-			d.Sent[reminders[i].key] = true
-		}
+		markPassed(d, now)
 	}
 	sortReminders(items)
 	return items
@@ -356,20 +370,23 @@ func reminderMessage(head string, items []reminderItem, loc *time.Location, now 
 	return sb.String(), notifyKeyboard(ds, loc)
 }
 
-// sendReminders напоминает по порогам 7д/3д/1д/3ч/1ч: об общих дедлайнах — в чат группы,
-// о личных — в личку тому, кто их добавил.
+// sendReminders напоминает об общих дедлайнах в чат группы (по отметкам, которые включил владелец),
+// о личных — в личку тому, кто их добавил, по всем отметкам из reminders.
 func (b *Bot) sendReminders(ctx context.Context) {
 	loc := b.cfg.Location
 	now := b.now()
 	var shared []reminderItem
 	personal := map[int64][]reminderItem{}
 	b.store.Update(func(s *storage.State) {
-		shared = takeReminders(s.Deadlines, now, b.groupID() != 0 && b.quietAt(now))
+		quiet := b.quietAt(now)
+		shared = takeReminders(s.Deadlines, b.groupMarks(), now, func(key string) bool {
+			return quiet && b.groupID() != 0 && !b.urgentAtNight(key)
+		})
 		if b.muted(muteRemind) { // отметки всё равно ставим, чтобы после включения не пришли старые
 			shared = nil
 		}
 		s.Week.Reminders += len(shared)
-		for _, it := range takeReminders(s.Personal, now, b.quietAt(now)) {
+		for _, it := range takeReminders(s.Personal, reminders, now, func(key string) bool { return quiet && !urgentReminder[key] }) {
 			personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
 		}
 		for key, d := range s.Personal {
@@ -458,7 +475,7 @@ func (b *Bot) checkCourses(ctx context.Context) {
 
 	if len(msgs) > 0 {
 		sort.Strings(msgs)
-		b.sendAdmin(ctx, "🔔 <b>Изменения в курсах СДО</b>\n\n"+strings.Join(msgs, "\n\n"))
+		b.noticeOwner(ctx, tellCourses, "🔔 <b>Изменения в курсах СДО</b>\n\n"+strings.Join(msgs, "\n\n"), nil)
 	}
 }
 
@@ -564,7 +581,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 	if len(changes) == 0 {
 		return
 	}
-	// Группе — только то, что касается сегодня и завтра; полный список — владельцу.
+	// Группе — только ближайшие дни; полный список — владельцу.
 	if b.groupID() != 0 && !b.muted(muteSchedule) {
 		if text, kb := b.scheduleGroupNotice(oldLessons, lessons); text != "" {
 			b.postGroup(ctx, text, kb)
@@ -577,7 +594,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		changes = changes[:maxShown]
 	}
 	monday := mondayOf(time.Now().In(b.cfg.Location))
-	b.sendAdminKB(ctx, head+strings.Join(changes, "\n\n"), keyboard(row(
+	b.noticeOwner(ctx, tellSchedule, head+strings.Join(changes, "\n\n"), keyboard(row(
 		btn("📅 Эта неделя", "w:"+monday.Format(dateKey)),
 		btn("Следующая ▶️", "w:"+monday.AddDate(0, 0, 7).Format(dateKey)),
 	)))

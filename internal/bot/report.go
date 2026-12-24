@@ -77,7 +77,7 @@ func (b *Bot) maybeWeeklyReport(ctx context.Context) {
 		s.LastWeeklyReport = now
 	})
 	if send {
-		b.sendAdmin(ctx, b.weeklyReportText(week, now))
+		b.noticeOwner(ctx, tellReport, b.weeklyReportText(week, now), nil)
 	}
 }
 
