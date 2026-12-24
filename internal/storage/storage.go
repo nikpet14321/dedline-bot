@@ -19,7 +19,8 @@ type Deadline struct {
 	Time   int64           `json:"time"` // unix-время дедлайна
 	Sent   map[string]bool `json:"sent"` // какие напоминания уже отправлены: "7d", "3d", ...
 
-	AddedBy string `json:"added_by,omitempty"` // свой дедлайн (Kind "manual"): кто добавил
+	AddedBy string `json:"added_by,omitempty"` // общий дедлайн не из СДО (Kind "manual"): кто добавил
+	OwnerID int64  `json:"owner_id,omitempty"` // личный дедлайн (Kind "personal"): Telegram ID того, кто его видит
 }
 
 // Activity — элемент курса (файл, задание, тест, форум...).
@@ -161,7 +162,10 @@ type State struct {
 	LastGradesCheck time.Time                       `json:"last_grades_check,omitempty"`
 	// Уведомления СДО: id последнего увиденного (0 — ещё не смотрели).
 	NotifSeen int64 `json:"notif_seen,omitempty"`
-	// Номер последнего своего дедлайна (/add). Ключ в Deadlines — "m<номер>", ID — минус номер.
+	// Личные дедлайны всех участников. Лежат отдельно от Deadlines, чтобы не попасть в чат группы,
+	// закреп или отчёт. Номера общие с ManualSeq.
+	Personal map[string]*Deadline `json:"personal,omitempty"`
+	// Номер последнего своего дедлайна (/add). Ключ в Deadlines и Personal — "m<номер>", ID — минус номер.
 	ManualSeq int `json:"manual_seq,omitempty"`
 
 	// Файлы с домашкой, от старых к новым, и номер последнего.
@@ -210,6 +214,9 @@ func (s *State) init() {
 	if s.Deadlines == nil {
 		s.Deadlines = map[string]*Deadline{}
 	}
+	if s.Personal == nil {
+		s.Personal = map[string]*Deadline{}
+	}
 	if s.Courses == nil {
 		s.Courses = map[string]*Course{}
 	}
@@ -231,9 +238,11 @@ func (s *State) init() {
 	if s.Week.Errors == nil {
 		s.Week.Errors = map[string]int{}
 	}
-	for _, d := range s.Deadlines {
-		if d.Sent == nil {
-			d.Sent = map[string]bool{}
+	for _, m := range []map[string]*Deadline{s.Deadlines, s.Personal} {
+		for _, d := range m {
+			if d.Sent == nil {
+				d.Sent = map[string]bool{}
+			}
 		}
 	}
 }

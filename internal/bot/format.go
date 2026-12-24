@@ -27,6 +27,8 @@ func kindText(kind string) string {
 		return "последний срок"
 	case manualKind:
 		return "✍️ своё"
+	case personalKind:
+		return "🔒 личное"
 	}
 	return "срок сдачи"
 }
@@ -108,6 +110,8 @@ func deadlinesByDay(ds []*storage.Deadline, loc *time.Location, now time.Time) s
 			b.WriteString(" (тест закрывается)")
 		case manualKind:
 			b.WriteString(" ✍️")
+		case personalKind:
+			b.WriteString(" 🔒")
 		}
 		b.WriteString("\n")
 	}

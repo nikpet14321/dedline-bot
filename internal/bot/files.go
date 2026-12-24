@@ -1,7 +1,7 @@
 package bot
 
-// Домашние задания в PDF. Участник группы присылает файл боту в личку и выбирает предмет,
-// остальные скачивают его через приложение или /files.
+// Домашние задания в PDF. Владелец бота, староста или зам (EDITORS) присылает файл боту в личку
+// и выбирает предмет, а все участники чата группы скачивают его через приложение или /files.
 // Сам файл лежит на серверах Telegram, у бота хранится только ссылка на него (file_id).
 
 import (
@@ -27,16 +27,21 @@ import (
 )
 
 const (
-	maxFiles       = 2000 // защита от бесконечного роста state.json
+	maxFiles       = 2000      // защита от бесконечного роста state.json
+	maxFileSize    = 15 << 20  // один файл
+	maxFilesTotal  = 120 << 20 // все файлы группы вместе
 	maxFileTitle   = 120
 	maxFileSubject = 100
-	filesInList    = 30 // сколько файлов предмета показывать кнопками в чате
-	draftTTL       = 7 * 24 * time.Hour
+	filesInList    = 30             // сколько файлов предмета показывать кнопками в чате
+	draftTTL       = 24 * time.Hour // брошенная загрузка тоже занимает место, поэтому долго не держим
 	namingTTL      = time.Hour
 	memberTTL      = 10 * time.Minute
 )
 
-const filesHelp = "Чтобы добавить домашку, пришли мне сюда, в личку, файл PDF. Предмет можно написать в подписи: <code>Физика</code> или <code>Физика: ДЗ 5</code>."
+const filesReadOnly = "Файлы добавляют " + editorsOnly + ". Скачать домашку можно в /files."
+
+// filesHelp — подсказка для тех, кто добавляет файлы.
+const filesHelp = "Чтобы добавить домашку, пришли мне сюда, в личку, файл PDF до 15 МБ. Предмет можно написать в подписи: <code>Физика</code> или <code>Физика: ДЗ 5</code>."
 
 // ---------- кто может пользоваться ----------
 
@@ -76,27 +81,32 @@ func (b *Bot) isMember(id int64) (bool, error) {
 	}
 	ok := cm.IsCreator() || cm.IsAdministrator() || cm.Status == "member" || cm.Status == "restricted" && cm.IsMember
 	if ok {
-		b.members.mu.Lock()
-		if b.members.until == nil || len(b.members.until) > 1000 {
-			b.members.until = map[int64]time.Time{}
-		}
-		b.members.until[id] = now.Add(memberTTL)
-		b.members.mu.Unlock()
+		b.rememberMember(id)
 	}
 	return ok, nil
 }
 
+// rememberMember — человек точно в группе: так сказал Telegram или он сам только что там написал.
+func (b *Bot) rememberMember(id int64) {
+	b.members.mu.Lock()
+	defer b.members.mu.Unlock()
+	if b.members.until == nil || len(b.members.until) > 1000 {
+		b.members.until = map[int64]time.Time{}
+	}
+	b.members.until[id] = b.now().Add(memberTTL)
+}
+
 const (
-	notMember     = "Файлы с домашкой доступны только участникам чата группы."
+	notMember     = "Это доступно только участникам чата группы."
 	memberUnknown = "Не получилось проверить, что ты в чате группы. Попробуй чуть позже."
 )
 
-// memberProblem — что ответить тому, кому файлы недоступны. Пусто — можно.
+// memberProblem — что ответить тому, кто не в группе. Пусто — всё в порядке.
 func (b *Bot) memberProblem(id int64) string {
 	ok, err := b.isMember(id)
 	switch {
 	case err != nil:
-		log.Printf("файлы: не удалось проверить участника группы: %v", err)
+		log.Printf("не удалось проверить участника группы: %v", err)
 		return memberUnknown
 	case !ok:
 		return notMember
@@ -180,8 +190,19 @@ func readCaption(list []string, caption string) (subject, title string) {
 
 // ---------- хранение ----------
 
-func (b *Bot) canDropFile(f storage.HomeworkFile, id int64) bool {
-	return f.UserID == id || b.isEditorID(id)
+func sizeText(n int64) string {
+	if n < 1<<20 {
+		return fmt.Sprintf("%d КБ", (n+1023)>>10)
+	}
+	return strings.TrimSuffix(strings.ReplaceAll(fmt.Sprintf("%.1f", float64(n)/(1<<20)), ".", ","), ",0") + " МБ"
+}
+
+// filesUsed — сколько занимают все файлы, вместе с теми, где предмет ещё не выбран.
+func filesUsed(files []storage.HomeworkFile) (n int64) {
+	for _, f := range files {
+		n += f.Size
+	}
+	return n
 }
 
 // readyFiles — файлы, у которых уже выбран предмет, от новых к старым.
@@ -248,6 +269,9 @@ func (b *Bot) handlePrivate(m *tgbotapi.Message) bool {
 	switch {
 	case m.From == nil:
 		return false
+	case (m.Document != nil || len(m.Photo) > 0) && !b.isEditorID(m.From.ID):
+		b.reply(m, capitalize(filesReadOnly))
+		return true
 	case m.Document != nil:
 		b.takeFile(m)
 		return true
@@ -273,12 +297,12 @@ func isPDF(d *tgbotapi.Document) bool {
 
 func (b *Bot) takeFile(m *tgbotapi.Message) {
 	d := m.Document
-	if problem := b.memberProblem(m.From.ID); problem != "" {
-		b.reply(m, problem)
-		return
-	}
 	if !isPDF(d) {
 		b.reply(m, "Принимаю только PDF. Сохрани документ в этом формате и пришли ещё раз.")
+		return
+	}
+	if int64(d.FileSize) > maxFileSize {
+		b.reply(m, fmt.Sprintf("❌ Файл слишком большой: %s, а можно до %s. Сожми PDF или раздели на части.", sizeText(int64(d.FileSize)), sizeText(maxFileSize)))
 		return
 	}
 	subject, title := readCaption(b.fileSubjects(), m.Caption)
@@ -293,7 +317,7 @@ func (b *Bot) takeFile(m *tgbotapi.Message) {
 		Subject: subject, UserID: m.From.ID, Author: userName(m.From), At: now, Album: m.MediaGroupID}
 
 	var twin *storage.HomeworkFile
-	full, asked := false, false
+	full, asked, used := false, false, int64(0)
 	err := b.store.Update(func(s *storage.State) {
 		// Незаконченные загрузки: брошенные давно и этот же файл, присланный повторно.
 		s.Files = slices.DeleteFunc(s.Files, func(x storage.HomeworkFile) bool {
@@ -306,7 +330,8 @@ func (b *Bot) takeFile(m *tgbotapi.Message) {
 				return
 			}
 		}
-		if full = len(s.Files) >= maxFiles; full {
+		used = filesUsed(s.Files)
+		if full = len(s.Files) >= maxFiles || used+f.Size > maxFilesTotal; full {
 			return
 		}
 		s.FileSeq++
@@ -336,7 +361,8 @@ func (b *Bot) takeFile(m *tgbotapi.Message) {
 	case twin != nil:
 		b.reply(m, fmt.Sprintf("Такой файл уже есть: <b>%s</b>, «%s». Прислал(а) %s.", esc(twin.Subject), esc(twin.Title), esc(twin.Author)))
 	case full:
-		b.reply(m, "❌ Файлов уже слишком много. Попроси владельца бота удалить старые.")
+		b.reply(m, fmt.Sprintf("❌ Для файла (%s) не хватает места: у группы занято %s из %s. Удали старые файлы в приложении, на вкладке «Файлы».",
+			sizeText(f.Size), sizeText(used), sizeText(maxFilesTotal)))
 	case f.Subject != "":
 		b.replyScreen(m, b.savedScreen(f.ID))
 	case !asked: // про остальные файлы того же сообщения не переспрашиваем
@@ -376,7 +402,7 @@ func (b *Bot) takeSubject(m *tgbotapi.Message) bool {
 // ---------- экраны в личке ----------
 //
 // Данные кнопок: f:l — предметы, f:h:хеш — файлы предмета, f:g:№ — прислать файл;
-// для своего файла: f:c:№ — выбрать предмет, f:s:№:хеш — поставить его, f:n:№ — вписать свой,
+// для тех, кто добавляет файлы: f:c:№ — выбрать предмет, f:s:№:хеш — поставить его, f:n:№ — вписать свой,
 // f:k:№ — вернуться к файлу, f:a:№ — сообщить группе, f:x:№ — удалить? f:X:№ — удалить.
 
 func fileLines(set []storage.HomeworkFile) string {
@@ -417,10 +443,14 @@ func (b *Bot) savedScreen(id int) screen {
 		keyboard(tell, row(btn("✏️ Сменить предмет", key("c")), btn("🗑 Удалить", key("x"))))}
 }
 
-func (b *Bot) filesScreen() screen {
+func (b *Bot) filesScreen(who int64) screen {
 	files := b.readyFiles()
+	help := ""
+	if b.isEditorID(who) {
+		help = filesHelp
+	}
 	if len(files) == 0 {
-		return screen{"📚 <b>Домашние задания</b>\n\nПока ни одного файла. " + filesHelp, nil}
+		return screen{strings.TrimSpace("📚 <b>Домашние задания</b>\n\nПока ни одного файла. " + help), nil}
 	}
 	count := map[string]int{}
 	var subjects []string
@@ -437,10 +467,16 @@ func (b *Bot) filesScreen() screen {
 		}
 		rows = append(rows, row(btn(fmt.Sprintf("%s · %d", cut(s, 50), count[s]), "f:h:"+subjectHash(s))))
 	}
-	return screen{"📚 <b>Домашние задания</b>\n\nВыбери предмет. " + filesHelp, keyboard(rows...)}
+	var used int64
+	b.store.View(func(s *storage.State) { used = filesUsed(s.Files) })
+	text := "📚 <b>Домашние задания</b>\n\nВыбери предмет, и я пришлю файл сюда."
+	if help != "" {
+		text += fmt.Sprintf("\n\n%s\n\nЗанято %s из %s.", help, sizeText(used), sizeText(maxFilesTotal))
+	}
+	return screen{text, keyboard(rows...)}
 }
 
-func (b *Bot) subjectScreen(hash string) screen {
+func (b *Bot) subjectScreen(hash string, who int64) screen {
 	var rows [][]tgbotapi.InlineKeyboardButton
 	subject, total := "", 0
 	for _, f := range b.readyFiles() {
@@ -453,7 +489,7 @@ func (b *Bot) subjectScreen(hash string) screen {
 		}
 	}
 	if total == 0 {
-		return b.filesScreen()
+		return b.filesScreen(who)
 	}
 	text := "📚 <b>" + esc(subject) + "</b>\n\nНажми на файл, и я пришлю его сюда."
 	if total > filesInList {
@@ -494,7 +530,7 @@ func (b *Bot) cmdFiles(m *tgbotapi.Message) {
 		b.reply(m, problem)
 		return
 	}
-	b.replyScreen(m, b.filesScreen())
+	b.replyScreen(m, b.filesScreen(m.From.ID))
 }
 
 // startFiles обрабатывает ссылки ?start=files и ?start=f12. false — это обычный /start.
@@ -596,9 +632,9 @@ func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc 
 	}
 	switch action {
 	case "l":
-		return b.filesScreen(), ""
+		return b.filesScreen(cq.From.ID), ""
 	case "h":
-		return b.subjectScreen(arg), ""
+		return b.subjectScreen(arg, cq.From.ID), ""
 	}
 
 	id, _ := strconv.Atoi(arg)
@@ -617,8 +653,8 @@ func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc 
 		}
 		return screen{}, "Этого файла уже нет"
 	}
-	if !b.canDropFile(set[0], cq.From.ID) {
-		return screen{}, "Это может только тот, кто прислал файл, владелец бота и редакторы"
+	if !b.isEditorID(cq.From.ID) {
+		return screen{}, "Это могут только " + editorsOnly
 	}
 	switch action {
 	case "c":
@@ -681,9 +717,11 @@ func (b *Bot) apiFiles(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		return map[string]any{"member": false, "files": list}, nil
 	}
 	for _, f := range b.readyFiles() {
-		list = append(list, fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, CanDrop: b.canDropFile(f, u.ID)})
+		list = append(list, fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, CanDrop: b.isEditorID(u.ID)})
 	}
-	return map[string]any{"member": true, "files": list}, nil
+	var used int64
+	b.store.View(func(s *storage.State) { used = filesUsed(s.Files) })
+	return map[string]any{"member": true, "files": list, "used": used, "limit": maxFilesTotal, "maxSize": maxFileSize}, nil
 }
 
 // fileFor находит файл из адреса запроса и проверяет, что человек в группе.
@@ -719,8 +757,8 @@ func (b *Bot) apiDeleteFile(_ context.Context, r *http.Request, u webapp.User) (
 	if err != nil {
 		return nil, err
 	}
-	if !b.canDropFile(f, u.ID) {
-		return nil, apiErr{http.StatusForbidden, "Удалить файл может тот, кто его прислал, владелец бота и редакторы."}
+	if !b.isEditorID(u.ID) {
+		return nil, apiErr{http.StatusForbidden, "Удалять файлы могут только " + editorsOnly + "."}
 	}
 	if err := b.dropFiles([]storage.HomeworkFile{f}); err != nil {
 		return nil, err

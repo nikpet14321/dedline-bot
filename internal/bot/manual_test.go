@@ -47,7 +47,7 @@ func TestParseAdd(t *testing.T) {
 }
 
 func TestManualDeadlines(t *testing.T) {
-	ft := &fakeTelegram{failing: map[string]string{}}
+	ft := &fakeTelegram{failing: map[string]string{}, members: map[string]bool{"10": true, "11": true}}
 	srv := httptest.NewServer(http.HandlerFunc(ft.handler))
 	defer srv.Close()
 	api, err := tgbotapi.NewBotAPIWithClient("TOKEN", srv.URL+"/bot%s/%s", srv.Client())
@@ -80,15 +80,20 @@ func TestManualDeadlines(t *testing.T) {
 
 	// Чужой не может добавить.
 	b.handleMessage(ctx, msg(999, 999, "/add 25.12 Физика: реферат"))
-	if !sentTo(999, "только владелец бота и редакторы") {
+	if !sentTo(999, notMember) {
 		t.Fatal("чужому должен прийти отказ")
 	}
 
-	// Редактор добавляет в личке: ответ ему и объявление в группе.
+	// Староста добавляет в личке себе, потом делает общим.
 	day := time.Now().In(b.cfg.Location).AddDate(0, 0, 10).Format("02.01")
 	b.handleMessage(ctx, msg(555, 555, "/add "+day+" Физика: реферат по оптике"))
-	if !sentTo(555, "Добавил дедлайн №1") || !sentTo(groupID, "Новый дедлайн</b> (добавил(а) Аня)") {
-		t.Fatal("нет ответа или объявления в группе")
+	if !sentTo(555, "Добавил личный дедлайн №1") || sentTo(groupID, "реферат") {
+		t.Fatal("личный дедлайн должен видеть только хозяин")
+	}
+	b.handleCallback(ctx, &tgbotapi.CallbackQuery{ID: "cb", Data: "sh:1", From: &tgbotapi.User{ID: 555, FirstName: "Аня"},
+		Message: &tgbotapi.Message{MessageID: 7, Chat: &tgbotapi.Chat{ID: 555, Type: "private"}}})
+	if !sentTo(groupID, "Новый дедлайн</b> (добавил(а) Аня)") {
+		t.Fatal("нет объявления в группе")
 	}
 	var d *storage.Deadline
 	b.store.View(func(s *storage.State) { d = s.Deadlines["m1"] })
@@ -102,8 +107,8 @@ func TestManualDeadlines(t *testing.T) {
 	if d == nil || sentTo(adminID, "Пропали из календаря") {
 		t.Fatal("свой дедлайн не должен пропадать при проверке СДО")
 	}
-	if !strings.Contains(b.deadlinesText(), "реферат по оптике ✍️") {
-		t.Fatalf("нет в /deadlines:\n%s", b.deadlinesText())
+	if !strings.Contains(b.deadlinesText(0), "реферат по оптике ✍️") {
+		t.Fatalf("нет в /deadlines:\n%s", b.deadlinesText(0))
 	}
 
 	// Изменение: без времени остаётся прежнее, без названия — прежнее название; напоминания сбрасываются.
@@ -149,6 +154,103 @@ func TestManualDeadlines(t *testing.T) {
 	}
 	if e := ft.last("editMessageText"); e == nil || !strings.Contains(e.Get("text"), "Дедлайн удалён") {
 		t.Fatalf("сообщение с кнопкой не обновлено: %v", e)
+	}
+
+	// В группе общий дедлайн добавляет только староста, остальных бот отправляет в личку.
+	b.handleMessage(ctx, msg(10, groupID, "/add "+day+" Химия: чужая лаба"))
+	if !sentTo(groupID, "добавь мне в личке") {
+		t.Fatal("нет подсказки про личку")
+	}
+	b.handleMessage(ctx, msg(555, groupID, "/add "+day+" Химия: общая лаба"))
+	b.store.View(func(s *storage.State) {
+		if len(s.Personal) != 0 || len(s.Deadlines) != 1 || s.Deadlines["m2"] == nil || s.Deadlines["m2"].AddedBy != "Аня" {
+			t.Fatalf("общий дедлайн: %+v, личные %+v", s.Deadlines, s.Personal)
+		}
+	})
+}
+
+func TestPersonalDeadlines(t *testing.T) {
+	b, out := newTestBot(t, &fakeSDO{alive: true, events: map[int64]int64{}})
+	b.cfg.Editors = []int64{555}
+	ctx := context.Background()
+	b.checkDeadlines(ctx)
+	take(out)
+	now := time.Now()
+	ann, bob := &tgbotapi.User{ID: 10, FirstName: "Аня"}, &tgbotapi.User{ID: 11, FirstName: "Боря"}
+	if _, err := b.saveManual(now.Add(30*time.Hour), "Физика", "секрет", ann, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Видит только хозяин: ни группа, ни другие, ни даже владелец бота.
+	for who, want := range map[int64]bool{0: false, 11: false, 555: false, adminID: false, 10: true} {
+		if got := strings.Contains(b.deadlinesText(who), "секрет"); got != want {
+			t.Errorf("/deadlines для %d: %v", who, got)
+		}
+		if got := strings.Contains(b.manualScreen(who).text, "секрет"); got != want {
+			t.Errorf("/manual для %d: %v", who, got)
+		}
+	}
+	// В группе viewer = 0, поэтому и сам хозяин там свои дедлайны не раскроет.
+	if viewer(&tgbotapi.Chat{ID: groupID, Type: "supergroup"}, ann) != 0 || viewer(&tgbotapi.Chat{ID: 10, Type: "private"}, ann) != 10 {
+		t.Error("viewer")
+	}
+
+	// Чужой номер выглядит как несуществующий.
+	for _, u := range []*tgbotapi.User{bob, {ID: 555}, {ID: adminID}} {
+		if _, err := b.editManual(ctx, 1, now.Add(50*time.Hour), "", "x", u, u.ID, true); err == nil || !strings.Contains(err.Error(), "№1 нет") {
+			t.Errorf("%d изменил: %v", u.ID, err)
+		}
+		if _, err := b.removeManual(ctx, 1, u, u.ID, true); err == nil || !strings.Contains(err.Error(), "№1 нет") {
+			t.Errorf("%d удалил: %v", u.ID, err)
+		}
+		if _, err := b.shareManual(ctx, 1, u, u.ID); err == nil {
+			t.Errorf("%d сделал чужое общим", u.ID)
+		}
+	}
+	if _, err := b.shareManual(ctx, 1, ann, 10); err == nil {
+		t.Error("обычный участник сделал дедлайн общим")
+	}
+
+	// Напоминание приходит только хозяину, в ленту не попадает.
+	if d, err := b.editManual(ctx, 1, now.Add(23*time.Hour), "", "", ann, 10, true); err != nil || d.Name != "секрет" {
+		t.Fatalf("хозяин не изменил: %v %+v", err, d)
+	}
+	b.store.Update(func(s *storage.State) { s.Personal["m1"].Sent = map[string]bool{"7d": true, "3d": true} })
+	b.checkDeadlines(ctx)
+	b.checkDeadlines(ctx)
+	msgs := take(out)
+	if len(msgs) != 1 || msgs[0].chat != 10 || !strings.Contains(msgs[0].text, "секрет") {
+		t.Fatalf("напоминание: %+v", msgs)
+	}
+	b.store.View(func(s *storage.State) {
+		for _, f := range s.Feed {
+			if strings.Contains(fmt.Sprint(f), "секрет") {
+				t.Errorf("личное попало в ленту: %+v", f)
+			}
+		}
+		if s.Week.Reminders != 0 {
+			t.Errorf("личное попало в отчёт: %d", s.Week.Reminders)
+		}
+	})
+
+	// Прошедшие чистятся, лишние сверх лимита не принимаются.
+	b.store.Update(func(s *storage.State) { s.Personal["m1"].Time = now.Add(-49 * time.Hour).Unix() })
+	b.sendReminders(ctx)
+	b.store.View(func(s *storage.State) {
+		if len(s.Personal) != 0 {
+			t.Errorf("старое не удалено: %+v", s.Personal)
+		}
+	})
+	for range maxPersonal {
+		if _, err := b.saveManual(now.Add(300*time.Hour), "", "x", ann, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.saveManual(now.Add(300*time.Hour), "", "x", ann, false); err != errTooMany {
+		t.Errorf("лимит: %v", err)
+	}
+	if _, err := b.saveManual(now.Add(300*time.Hour), "", "x", bob, false); err != nil {
+		t.Errorf("лимит общий на всех: %v", err)
 	}
 }
 

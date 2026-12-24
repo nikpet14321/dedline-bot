@@ -362,7 +362,7 @@ function deadlineRow(d, withDay) {
     h('span.left', h('b.num', String(n)), h('small', unit)),
     h('span', h('h3', d.name),
       d.course && h('p', d.course),
-      h('p', withDay ? WD[wday(d.day)] + ', ' + dm(d.day) + ' в ' : 'До ', h('span.num', d.clock), d.kind === 'close' && ', тест закрывается', d.n && ', свой дедлайн'),
+      h('p', withDay ? WD[wday(d.day)] + ', ' + dm(d.day) + ' в ' : 'До ', h('span.num', d.clock), d.kind === 'close' && ', тест закрывается', d.n && (d.personal ? ', личный' : ', от старосты')),
       fuse(d)));
 }
 
@@ -520,14 +520,14 @@ function weekList(days) {
 function viewDue() {
   const all = futureDeadlines();
   const courses = [...new Set(all.filter((d) => !d.n).map((d) => d.course))].sort((a, b) => a.localeCompare(b, 'ru'));
-  const chips = [['all', 'Все'], ...(all.some((d) => d.n) ? [['own', 'Свои']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
+  const chips = [['all', 'Все'], ...(all.some((d) => d.personal) ? [['own', 'Личные']] : []), ...(all.some((d) => d.n && !d.personal) ? [['shared', 'От старосты']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
   if (!chips.some(([k]) => k === S.filter)) S.filter = 'all';
-  const list = all.filter((d) => S.filter === 'all' || (S.filter === 'own' ? d.n : 'c:' + d.course === S.filter));
+  const list = all.filter((d) => S.filter === 'all' || (S.filter === 'own' ? d.personal : S.filter === 'shared' ? d.n && !d.personal : 'c:' + d.course === S.filter));
   const groups = new Map();
   for (const d of list) groups.set(d.day, [...(groups.get(d.day) || []), d]);
   return [
     h('header.head', h('div', h('h1', 'Дедлайны'), h('p', all.length ? 'Впереди ' + all.length : 'Впереди пусто')),
-      S.data.user.editor && h('button.add', { onclick: addSheet }, 'Добавить свой')),
+      h('button.add', { onclick: addSheet }, 'Добавить свой')),
     sdoWarning(),
     chips.length > 1 && h('div.chips', chips.map(([k, t]) => h('button.chip', { 'aria-pressed': String(S.filter === k), onclick: () => { buzz(); S.filter = k; render(); } }, t))),
     list.length ? [...groups].map(([k, ds]) => h('div.group', h('h2', cap(dayName(k)), h('span', rel(k))), h('div.list', ds.map((d) => deadlineRow(d)))))
@@ -545,15 +545,15 @@ function deadlineSheet(d) {
     h('h2', { id: 'sheet-title' }, d.name),
     h('p.sub', [d.course, d.kindText, d.addedBy && 'добавил(а) ' + d.addedBy].filter(Boolean).join(' · ')),
     h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), fuse(d)),
-    h('ul.fuse-key', { 'aria-label': 'Напоминания в чате группы' }, items),
-    h('p.note', 'По этим отметкам бот напоминает в чате группы.', S.data.quiet && ' Ночью (' + S.data.quiet + ') — только за 3 часа и за час.'),
+    h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
+    h('p.note', d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : 'По этим отметкам бот напоминает в чате группы.', S.data.quiet && ' Ночью (' + S.data.quiet + ') — только за 3 часа и за час.'),
     d.url && h('button.btn', { onclick: () => openLink(d.url) }, 'Открыть в СДО'),
-    d.n && S.data.user.editor && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
-    d.n && S.data.user.editor && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
+    d.canEdit && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
+    d.canEdit && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
 }
 
 function confirmDelete(d) {
-  openSheet(h('h2', { id: 'sheet-title' }, 'Удалить дедлайн?'), h('p.sub', '«' + d.name + '». Бот напишет об отмене в чат группы.'),
+  openSheet(h('h2', { id: 'sheet-title' }, 'Удалить дедлайн?'), h('p.sub', '«' + d.name + '». ' + (d.personal ? 'Он пропадёт из твоего списка, напоминаний больше не будет.' : 'Бот напишет об отмене в чат группы.')),
     h('p.err', { role: 'alert' }),
     h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
       await api('deadlines/' + d.n + '/delete', {});
@@ -569,16 +569,30 @@ function deadlineForm(d) {
   const date = h('input', { type: 'date', name: 'date', required: true, min: iso(k), value: iso(d ? d.day : addDays(k, 1)) });
   const names = new Set(S.data.deadlines.filter((d) => !d.n).map((d) => d.course));
   for (const x of group.days.values()) for (const b of x.blocks) for (const l of b.lessons) names.add(l.title);
+  // Общий дедлайн могут добавить только владелец, староста и зам, остальным выбор не показываем.
+  let shared = false;
+  const note = h('p.sub'), say = () => {
+    note.textContent = d ? (d.personal ? 'Его видишь только ты.' : 'Бот напишет об изменении в чат группы.')
+      : shared ? 'Его увидит вся группа, бот напишет о нём в чат.' : 'Для того, чего нет в СДО. Увидишь его только ты, бот напомнит в личку.';
+  };
+  const who = !d && S.data.user.editor && h('div.seg', [[false, 'Только мне'], [true, 'Всей группе']].map(([v, t]) => h('button', { type: 'button', 'aria-pressed': String(v === shared), onclick: (e) => {
+    shared = v; say(); buzz();
+    for (const b of e.currentTarget.parentElement.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
+  } }, t)));
+  say();
   const quick = [['Завтра', 1], ['Через 3 дня', 3], ['Через неделю', 7]];
   openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
     act(e.currentTarget.querySelector('.btn'), async () => {
-      const r = await api('deadlines' + (d ? '/' + d.n : ''), Object.fromEntries(f));
-      closeSheet(); toast((d ? 'Сохранено: ' : 'Добавлено: ') + dm(r.day) + ', ' + r.clock, 'success'); await refresh();
+      const r = await api('deadlines' + (d ? '/' + d.n : ''), { ...Object.fromEntries(f), shared });
+      closeSheet();
+      if (r.noDM) toast('Добавлено, но напоминания не дойдут: открой личку с ботом и нажми «Старт».', 'warning');
+      else toast((d ? 'Сохранено: ' : 'Добавлено: ') + dm(r.day) + ', ' + r.clock, 'success');
+      await refresh();
     });
   } },
-  h('h2', { id: 'sheet-title' }, d ? 'Изменить дедлайн' : 'Свой дедлайн'), h('p.sub', d ? 'Бот напишет об изменении в чат группы.' : 'Для того, чего нет в СДО. Его увидит вся группа.'),
+  h('h2', { id: 'sheet-title' }, d ? 'Изменить дедлайн' : 'Свой дедлайн'), note, who,
   h('label.field', h('span', 'Что сделать'), h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Реферат по оптике', value: d && d.name, autocomplete: 'off' })),
   h('label.field', h('span', 'Предмет, если нужен'), h('input', { name: 'course', maxlength: 40, list: 'courses', placeholder: 'Физика', value: d && d.course !== 'Своё' && d.course, autocomplete: 'off' })),
   h('datalist', { id: 'courses' }, [...names].filter((n) => n.length <= 40).sort().map((n) => h('option', { value: n }))),
@@ -589,14 +603,14 @@ function deadlineForm(d) {
 
 // ---------- экран «Файлы» ----------
 
-const sizeText = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' МБ' : Math.max(1, Math.round(n / 1024)) + ' КБ');
+const sizeText = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1).replace('.0', '').replace('.', ',') + ' МБ' : (n && Math.max(1, Math.round(n / 1024))) + ' КБ');
 const fileInfo = (f) => [f.author, stamp(f.at).replace(/^(\d.*) в .*$/, '$1'), f.size && sizeText(f.size)].filter(Boolean).join(' · ');
 
 async function viewFiles() {
-  const { member, files } = await page('files');
-  const head = h('header.head', h('div', h('h1', 'Файлы'), h('p', 'Домашние задания в PDF')), member && h('button.add', { onclick: addFileSheet }, 'Добавить'));
+  const { member, files, used, limit } = await page('files');
+  const head = h('header.head', h('div', h('h1', 'Файлы'), h('p', member && S.data.user.editor ? 'Занято ' + nb(sizeText(used)) + ' из ' + nb(sizeText(limit)) : 'Домашние задания в PDF')), S.data.user.editor && h('button.add', { onclick: addFileSheet }, 'Добавить'));
   if (!member) return [head, empty('Только для группы', 'Файлы видят участники чата группы. Вступи в него и открой вкладку ещё раз.')];
-  if (!files.length) return [head, empty('Пока ни одного файла', 'Пришли боту в личку PDF с домашкой, и он появится здесь у всей группы.')];
+  if (!files.length) return [head, empty('Пока ни одного файла', S.data.user.editor ? 'Пришли боту в личку PDF с домашкой, и он появится здесь у всей группы.' : 'Домашка появится здесь, когда её добавит староста или зам.')];
   const subjects = [...new Set(files.map((f) => f.subject))].sort((a, b) => a.localeCompare(b, 'ru'));
   if (!subjects.includes(S.fileFilter)) S.fileFilter = 'all';
   const chip = (id, title) => h('button.chip', { 'aria-pressed': String(S.fileFilter === id), onclick: () => { buzz(); S.fileFilter = id; render(); } }, title);
@@ -616,8 +630,8 @@ const chatButton = () => S.data.bot && atLeast('6.1') && h('button.btn', { oncli
 
 function addFileSheet() {
   openSheet(h('h2', { id: 'sheet-title' }, 'Добавить домашку'), h('p.sub', 'Файл увидят все участники группы.'),
-    h('ol.steps', h('li', 'Открой личку с ботом.'), h('li', 'Прикрепи PDF как файл и отправь.'), h('li', 'Выбери предмет кнопкой под ответом бота.')),
-    h('p.note', 'Удалить файл потом сможешь ты, владелец бота и редакторы.'),
+    h('ol.steps', h('li', 'Открой личку с ботом.'), h('li', 'Прикрепи PDF до 15 МБ как файл и отправь.'), h('li', 'Выбери предмет кнопкой под ответом бота.')),
+    h('p.note', 'Удалить файл можно здесь же: нажми на него в списке.'),
     chatButton() || h('button.btn', { onclick: closeSheet }, 'Понятно'));
 }
 
@@ -664,9 +678,9 @@ const PAGES = {
   teacher: ['Преподаватель', '', pageTeacher],
   look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
-  own: ['Свои дедлайны', 'Чего нет в СДО', pageOwn],
+  own: ['Личные дедлайны', 'Видишь только ты', pageOwn],
   about: ['О боте', 'Напоминания и команды', pageAbout],
-  grades: ['Оценки', 'Из отчёта по каждому курсу', pageGrades],
+  grades: ['Оценки', 'Из отчёта по каждому курсу', pageGrades, 'Beta'],
   courses: ['Курсы СДО', 'Задания, файлы и тесты', pageCourses],
   bell: ['Уведомления СДО', 'То, что в колокольчике', pageBell],
   report: ['Отчёт за неделю', 'Счётчики с прошлого отчёта', pageReport],
@@ -674,7 +688,8 @@ const PAGES = {
   access: ['Доступ к СДО', 'Cookie и автоперезаход', pageAccess],
 };
 
-const pageRow = (id) => h('button.row', { onclick: () => openSub(id) }, h('span', PAGES[id][0], h('small', PAGES[id][1])), icon('right', 18));
+const badge = (id) => PAGES[id][3] && [' ', h('span.beta', PAGES[id][3])]; // раздел ещё не доделан
+const pageRow = (id) => h('button.row', { onclick: () => openSub(id) }, h('span', PAGES[id][0], badge(id), h('small', PAGES[id][1])), icon('right', 18));
 
 function viewMore() {
   const u = S.data.user;
@@ -702,7 +717,7 @@ async function copy(text) {
 
 async function subPage() {
   const [title, , build] = PAGES[S.sub];
-  return [backButton(), h('header.head', h('h1', (S.arg && S.arg.title) || title)), await build()];
+  return [backButton(), h('header.head', h('h1', (S.arg && S.arg.title) || title, badge(S.sub))), await build()];
 }
 
 // page берёт ответ раздела из памяти или загружает его.
@@ -779,16 +794,16 @@ async function pageTeacher() {
 }
 
 function pageOwn() {
-  const own = futureDeadlines().filter((d) => d.n);
-  return [own.length ? h('div.list', own.map((d) => deadlineRow(d, true))) : empty('Своих дедлайнов нет', S.data.user.editor ? 'Добавь то, что задали на паре, но не выложили в СДО.' : 'Их добавляют владелец бота и редакторы.'),
-    S.data.user.editor && h('section', h('button.btn', { onclick: addSheet }, 'Добавить свой'))];
+  const own = futureDeadlines().filter((d) => d.personal);
+  return [own.length ? h('div.list', own.map((d) => deadlineRow(d, true))) : empty('Личных дедлайнов нет', 'Добавь то, о чём напомнить только тебе. Другие этого не увидят.'),
+    h('section', h('button.btn', { onclick: addSheet }, 'Добавить свой'))];
 }
 
 function pageAbout() {
   const q = S.data.quiet;
   return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар на сегодня и завтра.\n\nО каждом дедлайне он напоминает пять раз: за 7 дней, 3 дня, день, 3 часа и час. Полоска под дедлайном показывает, какие из этих отметок уже прошли.'
     + (q ? '\n\nС ' + q.replace('–', ' до ') + ' бот молчит. Исключение — напоминания за 3 часа и за час.' : '')),
-  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'свои дедлайны'], ['/files', 'домашка в PDF'], ['/chatid, /myid', 'номера для настройки']]
+  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/files', 'домашка в PDF'], ['/chatid, /myid', 'номера для настройки']]
     .map(([a, b]) => h('div.row', h('span', a), h('span.v', b)))))];
 }
 

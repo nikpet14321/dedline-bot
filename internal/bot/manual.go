@@ -1,8 +1,10 @@
 package bot
 
 // Свои дедлайны: то, чего нет в СДО («реферат к пятнице», сказанный на паре).
-// Добавлять, менять и удалять могут владелец бота и редакторы (EDITORS). Такие дедлайны
-// попадают в закреп, /deadlines и напоминания так же, как задания из СДО.
+//
+// Личные добавляет себе любой участник чата группы: их видит только он, напоминания приходят
+// ему в личку. Общие добавляют владелец бота, староста и зам (EDITORS): они попадают в закреп,
+// /deadlines и напоминания в чате так же, как задания из СДО.
 
 import (
 	"context"
@@ -20,11 +22,15 @@ import (
 )
 
 const (
-	manualKind = "manual"
-	noCourse   = "Своё" // вместо предмета, если его не указали
+	manualKind   = "manual"   // общий: лежит в State.Deadlines
+	personalKind = "personal" // личный: лежит в State.Personal
+	noCourse     = "Своё"     // вместо предмета, если его не указали
+	maxPersonal  = 100        // личных дедлайнов у одного человека
 )
 
 const addHelp = `✍️ <b>Свой дедлайн</b> (то, чего нет в СДО)
+
+Напиши мне в личку, и я напомню только тебе. Другие его не увидят.
 
 <code>/add 25.12 Физика: реферат по оптике</code> — до 23:59 25 декабря
 <code>/add 25.12 18:00 Физика: реферат</code> — со временем
@@ -37,6 +43,17 @@ const addHelp = `✍️ <b>Свой дедлайн</b> (то, чего нет в
 /manual — список своих дедлайнов (там же кнопки удаления)
 /edit номер новая_дата [время] [название] — изменить
 /del номер — удалить`
+
+const editorsOnly = "владелец бота, староста и зам"
+
+var (
+	errSharedEdit = errors.New("общие дедлайны меняют только " + editorsOnly)
+	errTooMany    = fmt.Errorf("у тебя уже %d личных дедлайнов, удали ненужные", maxPersonal)
+)
+
+func errNoManual(n int) error {
+	return fmt.Errorf("своего дедлайна №%d нет (может, уже удалён)", n)
+}
 
 func (b *Bot) isEditorID(id int64) bool {
 	if b.isAdminID(id) {
@@ -170,14 +187,30 @@ func userName(u *tgbotapi.User) string {
 	return n
 }
 
+// viewer — чьи личные дедлайны можно показать в этом чате. 0 — ничьи: в группе их увидели бы все.
+func viewer(chat *tgbotapi.Chat, u *tgbotapi.User) int64 {
+	if chat == nil || u == nil || !chat.IsPrivate() {
+		return 0
+	}
+	return u.ID
+}
+
 func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 	args := strings.TrimSpace(m.CommandArguments())
 	if args == "" {
 		b.reply(m, addHelp)
 		return
 	}
-	if m.From == nil || !b.isEditorID(m.From.ID) {
-		b.reply(m, "Добавлять дедлайны могут только владелец бота и редакторы (настройка EDITORS).")
+	if m.From == nil {
+		return
+	}
+	shared := !m.Chat.IsPrivate()
+	if shared && !b.isEditorID(m.From.ID) {
+		b.reply(m, "Свой дедлайн добавь мне в личке: его увидишь только ты. Общие для группы добавляют "+editorsOnly+".")
+		return
+	}
+	if problem := b.memberProblem(m.From.ID); problem != "" {
+		b.reply(m, problem)
 		return
 	}
 	when, course, name, err := parseAdd(args, b.now(), b.cfg.Location)
@@ -185,32 +218,63 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, "❌ "+esc(err.Error())+"\n\n"+addHelp)
 		return
 	}
-	d := b.saveManual(when, course, name, userName(m.From))
-	line := deadlineLine(&d, b.cfg.Location, b.now())
-	n := -d.ID
-	b.replyKB(m, fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню вместе с остальными.", n, line),
-		keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
-	if m.Chat.ID != b.cfg.GroupChatID { // в группе ответ на /add и так всем виден
-		b.announceManual(ctx, &d)
+	d, err := b.saveManual(when, course, name, m.From, shared)
+	if err != nil {
+		b.reply(m, "❌ "+esc(capitalize(err.Error()))+".")
+		return
 	}
-	b.updatePinned(ctx)
+	line, n := deadlineLine(&d, b.cfg.Location, b.now()), -d.ID
+	text := fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню всей группе вместе с остальными.", n, line)
+	var share []tgbotapi.InlineKeyboardButton
+	if !shared {
+		text = fmt.Sprintf("✅ Добавил личный дедлайн №%d:\n%s\n\nЕго видишь только ты. Напомню здесь, в личке.", n, line)
+		if b.isEditorID(m.From.ID) {
+			share = row(btn("👥 Сделать общим для группы", fmt.Sprintf("sh:%d", n)))
+		}
+	}
+	b.replyKB(m, text, keyboard(share, row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
+	if shared {
+		if m.Chat.ID != b.cfg.GroupChatID { // в группе ответ на /add и так всем виден
+			b.announceManual(ctx, &d)
+		}
+		b.updatePinned(ctx)
+	}
 }
 
-// saveManual записывает свой дедлайн в состояние и возвращает его копию.
-func (b *Bot) saveManual(when time.Time, course, name, by string) storage.Deadline {
+// saveManual записывает свой дедлайн в состояние и возвращает его копию. Права проверяет тот, кто вызвал.
+func (b *Bot) saveManual(when time.Time, course, name string, by *tgbotapi.User, shared bool) (storage.Deadline, error) {
 	if course == "" {
 		course = noCourse
 	}
 	var d storage.Deadline
-	b.store.Update(func(s *storage.State) {
+	full := false
+	err := b.store.Update(func(s *storage.State) {
+		d = storage.Deadline{Name: name, Course: course, Time: when.Unix(), Sent: map[string]bool{}}
+		to := s.Deadlines
+		if shared {
+			d.Kind, d.AddedBy = manualKind, userName(by)
+		} else {
+			d.Kind, d.OwnerID, to = personalKind, by.ID, s.Personal
+			count := 0
+			for _, x := range s.Personal {
+				if x.OwnerID == by.ID {
+					count++
+				}
+			}
+			if full = count >= maxPersonal; full {
+				return
+			}
+		}
 		s.ManualSeq++
-		d = storage.Deadline{ID: -int64(s.ManualSeq), Name: name, Kind: manualKind, Course: course,
-			Time: when.Unix(), Sent: map[string]bool{}, AddedBy: by}
+		d.ID = -int64(s.ManualSeq)
 		markPassed(&d, b.now())
 		c := d
-		s.Deadlines[manualKey(s.ManualSeq)] = &c
+		to[manualKey(s.ManualSeq)] = &c
 	})
-	return d
+	if full {
+		return d, errTooMany
+	}
+	return d, err
 }
 
 func (b *Bot) announceManual(ctx context.Context, d *storage.Deadline) {
@@ -220,8 +284,46 @@ func (b *Bot) announceManual(ctx context.Context, d *storage.Deadline) {
 
 func manualKey(n int) string { return "m" + strconv.Itoa(n) }
 
-func (b *Bot) manualList() []*storage.Deadline {
+// findManual ищет дедлайн №n: личный — только у его хозяина, иначе общий. Вызывать под блокировкой состояния.
+func findManual(s *storage.State, n int, who int64) *storage.Deadline {
+	if d := s.Personal[manualKey(n)]; d != nil && who != 0 && d.OwnerID == who {
+		return d
+	}
+	if d := s.Deadlines[manualKey(n)]; d != nil && d.Kind == manualKind {
+		return d
+	}
+	return nil
+}
+
+func (b *Bot) canEditManual(d *storage.Deadline, id int64) bool {
+	if d.Kind == personalKind {
+		return d.OwnerID == id
+	}
+	return d.Kind == manualKind && b.isEditorID(id)
+}
+
+// personalDeadlines — будущие личные дедлайны одного человека.
+func (b *Bot) personalDeadlines(who int64) []*storage.Deadline {
+	if who == 0 {
+		return nil
+	}
 	var list []*storage.Deadline
+	now := b.now().Unix()
+	b.store.View(func(s *storage.State) {
+		for _, d := range s.Personal {
+			if d.OwnerID == who && d.Time > now {
+				c := *d
+				list = append(list, &c)
+			}
+		}
+	})
+	sortDeadlines(list)
+	return list
+}
+
+// manualList — личные дедлайны человека и общие, добавленные не из СДО.
+func (b *Bot) manualList(who int64) []*storage.Deadline {
+	list := b.personalDeadlines(who)
 	now := b.now().Unix()
 	b.store.View(func(s *storage.State) {
 		for _, d := range s.Deadlines {
@@ -235,8 +337,8 @@ func (b *Bot) manualList() []*storage.Deadline {
 	return list
 }
 
-func (b *Bot) manualScreen() screen {
-	list := b.manualList()
+func (b *Bot) manualScreen(who int64) screen {
+	list := b.manualList(who)
 	if len(list) == 0 {
 		return screen{"✍️ Своих дедлайнов нет.\n\n" + addHelp, nil}
 	}
@@ -250,29 +352,34 @@ func (b *Bot) manualScreen() screen {
 			fmt.Fprintf(&sb, "\n   добавил(а): %s", esc(d.AddedBy))
 		}
 		sb.WriteString("\n")
-		if len(rows) < 8 {
+		// В группе не знаем, кто нажмёт, поэтому кнопки есть у всех, а права проверяются при нажатии.
+		if len(rows) < 8 && (who == 0 || b.canEditManual(d, who)) {
 			t := time.Unix(d.Time, 0).In(loc)
 			rows = append(rows, row(btn(cut(fmt.Sprintf("🗑 №%d · %s · %s", -d.ID, t.Format("02.01"), d.Name), 40), fmt.Sprintf("rm:%d", -d.ID))))
 		}
+	}
+	if who != 0 {
+		sb.WriteString("\n🔒 — личные, их видишь только ты. ✍️ — общие для группы.")
 	}
 	sb.WriteString("\nИзменить: /edit номер новая_дата [время] [название].\nУдалить: кнопкой ниже или /del номер.")
 	return screen{sb.String(), keyboard(rows...)}
 }
 
-// editManual меняет свой дедлайн №n. Пустые курс и название остаются прежними.
-// Если сдвинулся срок, напоминания отсчитываются заново.
-func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, name string, by *tgbotapi.User, announce bool) (storage.Deadline, error) {
-	if by == nil || !b.isEditorID(by.ID) {
-		return storage.Deadline{}, errors.New("менять дедлайны могут только владелец бота и редакторы")
-	}
+// editManual меняет дедлайн №n. Пустые курс и название остаются прежними.
+// Если сдвинулся срок, напоминания отсчитываются заново. who — чьи личные дедлайны доступны (см. viewer),
+// announce — написать группе, если дедлайн общий.
+func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, name string, by *tgbotapi.User, who int64, announce bool) (storage.Deadline, error) {
 	var old, cur storage.Deadline
-	found := false
+	found, allowed := false, false
 	b.store.Update(func(s *storage.State) {
-		d, ok := s.Deadlines[manualKey(n)]
-		if !ok || d.Kind != manualKind {
+		d := findManual(s, n, who)
+		if d == nil {
 			return
 		}
 		found, old = true, *d
+		if allowed = by != nil && b.canEditManual(d, by.ID); !allowed {
+			return
+		}
 		if course != "" {
 			d.Course = course
 		}
@@ -286,9 +393,12 @@ func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, nam
 		cur = *d
 	})
 	if !found {
-		return cur, fmt.Errorf("своего дедлайна №%d нет (может, уже удалён)", n)
+		return cur, errNoManual(n)
 	}
-	if old.Time == cur.Time && old.Name == cur.Name && old.Course == cur.Course {
+	if !allowed {
+		return cur, errSharedEdit
+	}
+	if cur.Kind == personalKind || old.Time == cur.Time && old.Name == cur.Name && old.Course == cur.Course {
 		return cur, nil
 	}
 	if announce {
@@ -306,6 +416,33 @@ func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, nam
 	return cur, nil
 }
 
+// shareManual делает личный дедлайн общим для группы.
+func (b *Bot) shareManual(ctx context.Context, n int, by *tgbotapi.User, who int64) (storage.Deadline, error) {
+	if by == nil || !b.isEditorID(by.ID) {
+		return storage.Deadline{}, errors.New("общие дедлайны добавляют только " + editorsOnly)
+	}
+	var out storage.Deadline
+	found := false
+	b.store.Update(func(s *storage.State) {
+		d := findManual(s, n, who)
+		if d == nil || d.Kind != personalKind || d.Time <= b.now().Unix() {
+			return
+		}
+		found = true
+		delete(s.Personal, manualKey(n))
+		d.Kind, d.OwnerID, d.AddedBy, d.Sent = manualKind, 0, userName(by), map[string]bool{}
+		markPassed(d, b.now())
+		s.Deadlines[manualKey(n)] = d
+		out = *d
+	})
+	if !found {
+		return out, fmt.Errorf("личного дедлайна №%d нет (может, он уже общий или прошёл)", n)
+	}
+	b.announceManual(ctx, &out)
+	b.updatePinned(ctx)
+	return out, nil
+}
+
 const editHelp = `✏️ <b>Изменить свой дедлайн</b>
 
 <code>/edit 3 26.12</code> — перенести №3 на 26 декабря, время прежнее
@@ -320,20 +457,17 @@ func (b *Bot) cmdEdit(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, editHelp)
 		return
 	}
-	if m.From == nil || !b.isEditorID(m.From.ID) {
-		b.reply(m, "Менять дедлайны могут только владелец бота и редакторы (настройка EDITORS).")
-		return
-	}
 	n, err := strconv.Atoi(strings.TrimPrefix(f[0], "№"))
 	if err != nil || n <= 0 {
 		b.reply(m, "❌ Первым должен идти номер дедлайна.\n\n"+editHelp)
 		return
 	}
+	who := viewer(m.Chat, m.From)
 	f = f[1:]
 	if len(f) == 1 || !clockRe.MatchString(f[1]) { // время не указали — оставляем прежнее
 		clock := ""
 		b.store.View(func(s *storage.State) {
-			if d, ok := s.Deadlines[manualKey(n)]; ok {
+			if d := findManual(s, n, who); d != nil {
 				clock = time.Unix(d.Time, 0).In(b.cfg.Location).Format("15:04")
 			}
 		})
@@ -347,7 +481,7 @@ func (b *Bot) cmdEdit(ctx context.Context, m *tgbotapi.Message) {
 		return
 	}
 	course, name := splitCourse(rest)
-	d, err := b.editManual(ctx, n, when, course, name, m.From, m.Chat.ID != b.cfg.GroupChatID)
+	d, err := b.editManual(ctx, n, when, course, name, m.From, who, m.Chat.ID != b.cfg.GroupChatID)
 	if err != nil {
 		b.reply(m, "❌ "+esc(err.Error()))
 		return
@@ -355,22 +489,33 @@ func (b *Bot) cmdEdit(ctx context.Context, m *tgbotapi.Message) {
 	b.reply(m, fmt.Sprintf("✏️ Дедлайн №%d теперь такой:\n%s", n, deadlineLine(&d, b.cfg.Location, b.now())))
 }
 
-// removeManual удаляет свой дедлайн №n. Возвращает строку о нём (для сообщения) или ошибку.
-func (b *Bot) removeManual(ctx context.Context, n int, by *tgbotapi.User, announce bool) (string, error) {
-	if by == nil || !b.isEditorID(by.ID) {
-		return "", errors.New("удалять дедлайны могут только владелец бота и редакторы")
-	}
+// removeManual удаляет дедлайн №n. Возвращает строку о нём (для сообщения) или ошибку. who и announce — как в editManual.
+func (b *Bot) removeManual(ctx context.Context, n int, by *tgbotapi.User, who int64, announce bool) (string, error) {
 	var d *storage.Deadline
+	allowed := false
 	b.store.Update(func(s *storage.State) {
-		if x, ok := s.Deadlines[manualKey(n)]; ok && x.Kind == manualKind {
-			d = x
+		if d = findManual(s, n, who); d == nil {
+			return
+		}
+		if allowed = by != nil && b.canEditManual(d, by.ID); !allowed {
+			return
+		}
+		if d.Kind == personalKind {
+			delete(s.Personal, manualKey(n))
+		} else {
 			delete(s.Deadlines, manualKey(n))
 		}
 	})
 	if d == nil {
-		return "", fmt.Errorf("своего дедлайна №%d нет (может, уже удалён)", n)
+		return "", errNoManual(n)
+	}
+	if !allowed {
+		return "", errSharedEdit
 	}
 	line := deadlineLine(d, b.cfg.Location, b.now())
+	if d.Kind == personalKind {
+		return line, nil
+	}
 	if announce {
 		b.postGroup(ctx, fmt.Sprintf("❌ <b>Дедлайн отменён</b> (удалил(а) %s)\n\n%s", esc(userName(by)), line), nil)
 	}
@@ -379,13 +524,14 @@ func (b *Bot) removeManual(ctx context.Context, n int, by *tgbotapi.User, announ
 }
 
 func (b *Bot) cmdDel(ctx context.Context, m *tgbotapi.Message) {
+	who := viewer(m.Chat, m.From)
 	arg := strings.TrimPrefix(strings.TrimSpace(m.CommandArguments()), "№")
 	n, err := strconv.Atoi(arg)
 	if err != nil || n <= 0 {
-		b.replyScreen(m, b.manualScreen())
+		b.replyScreen(m, b.manualScreen(who))
 		return
 	}
-	line, err := b.removeManual(ctx, n, m.From, m.Chat.ID != b.cfg.GroupChatID)
+	line, err := b.removeManual(ctx, n, m.From, who, m.Chat.ID != b.cfg.GroupChatID)
 	if err != nil {
 		b.reply(m, "❌ "+esc(err.Error()))
 		return

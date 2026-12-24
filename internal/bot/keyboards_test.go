@@ -137,6 +137,7 @@ type fakeTelegram struct {
 
 	nextID  int               // message_id для следующего sendMessage
 	failing map[string]string // метод → текст ошибки, которой ответить
+	members map[string]bool   // user_id тех, кто состоит в группе
 }
 
 func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +158,8 @@ func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, failMsg)
 	case method == "getMe":
 		io.WriteString(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"t","username":"test_bot"}}`)
+	case method == "getChatMember":
+		fmt.Fprintf(w, `{"ok":true,"result":{"status":%q}}`, map[bool]string{true: "member", false: "left"}[f.members[r.Form.Get("user_id")]])
 	case method == "sendMessage":
 		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":0,"chat":{"id":%s,"type":"group"}}}`, id, r.Form.Get("chat_id"))
 	default:

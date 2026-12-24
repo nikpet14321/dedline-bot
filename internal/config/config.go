@@ -16,7 +16,7 @@ type Config struct {
 	TelegramToken string
 	GroupChatID   int64   // общий чат группы (дедлайны, напоминания)
 	AdminID       int64   // твой Telegram ID (изменения, ошибки, команды управления)
-	Editors       []int64 // кто ещё может добавлять свои дедлайны (/add)
+	Editors       []int64 // староста и зам: общие дедлайны и файлы с домашкой, как и владелец
 
 	SDOURL        string // https://online-edu.mirea.ru
 	MoodleSession string // начальное значение cookie MoodleSession (можно прислать позже командой /cookie)

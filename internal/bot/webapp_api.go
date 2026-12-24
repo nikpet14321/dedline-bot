@@ -36,15 +36,20 @@ type deadlineDTO struct {
 	Day      string `json:"day"` // 20261225
 	Clock    string `json:"clock"`
 	AddedBy  string `json:"addedBy,omitempty"`
+	Personal bool   `json:"personal,omitempty"` // видит только этот человек
+	CanEdit  bool   `json:"canEdit,omitempty"`
+	NoDM     bool   `json:"noDM,omitempty"` // напоминания не дойдут: человек не нажал «Старт» в личке
 }
 
-func (b *Bot) deadlineDTO(d *storage.Deadline) deadlineDTO {
+func (b *Bot) deadlineDTO(d *storage.Deadline, userID int64) deadlineDTO {
 	t := time.Unix(d.Time, 0).In(b.cfg.Location)
 	out := deadlineDTO{Key: strconv.FormatInt(d.ID, 10), Name: d.Name, Course: d.Course, Kind: d.Kind,
 		KindText: kindText(d.Kind), URL: d.URL, Time: d.Time, Day: t.Format(dateKey), Clock: t.Format("15:04"), AddedBy: d.AddedBy}
-	if d.Kind == manualKind {
+	if d.Kind == manualKind || d.Kind == personalKind {
 		out.N = int(-d.ID)
-		out.KindText = "свой дедлайн"
+		out.Personal = d.Kind == personalKind
+		out.KindText = map[bool]string{true: "личный дедлайн", false: "общий дедлайн"}[out.Personal]
+		out.CanEdit = b.canEditManual(d, userID)
 	}
 	return out
 }
@@ -81,8 +86,10 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	now := b.now()
 	loc := b.cfg.Location
 	deadlines := []deadlineDTO{}
-	for _, d := range b.futureDeadlines() {
-		deadlines = append(deadlines, b.deadlineDTO(d))
+	list := append(b.futureDeadlines(), b.personalDeadlines(u.ID)...)
+	sortDeadlines(list)
+	for _, d := range list {
+		deadlines = append(deadlines, b.deadlineDTO(d, u.ID))
 	}
 	lessons, weeks := b.scheduleData()
 	exams := []examDTO{}
@@ -238,18 +245,19 @@ const (
 )
 
 // deadlineInput читает и проверяет форму дедлайна из приложения.
-func (b *Bot) deadlineInput(r *http.Request) (when time.Time, course, name string, err error) {
+func (b *Bot) deadlineInput(r *http.Request) (when time.Time, course, name string, shared bool, err error) {
 	var in struct {
 		Date   string `json:"date"` // 2026-12-25
 		Clock  string `json:"clock"`
 		Course string `json:"course"`
 		Name   string `json:"name"`
+		Shared bool   `json:"shared"` // для всей группы; при правке не важно
 	}
 	if err := readJSON(r, &in); err != nil {
-		return when, "", "", err
+		return when, "", "", false, err
 	}
-	bad := func(msg string) (time.Time, string, string, error) {
-		return time.Time{}, "", "", apiErr{http.StatusBadRequest, msg}
+	bad := func(msg string) (time.Time, string, string, bool, error) {
+		return time.Time{}, "", "", false, apiErr{http.StatusBadRequest, msg}
 	}
 	name, course = clean(in.Name), clean(in.Course)
 	if in.Clock == "" {
@@ -271,18 +279,42 @@ func (b *Bot) deadlineInput(r *http.Request) (when time.Time, course, name strin
 	case when.After(now.AddDate(2, 0, 0)):
 		return bad("Срок слишком далеко: проверь год.")
 	}
-	return when, course, name, nil
+	return when, course, name, in.Shared, nil
 }
 
 func (b *Bot) apiAddDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
-	when, course, name, err := b.deadlineInput(r)
+	when, course, name, shared, err := b.deadlineInput(r)
 	if err != nil {
 		return nil, err
 	}
-	d := b.saveManual(when, course, name, userName(tgUser(u)))
-	b.announceManual(ctx, &d)
-	b.updatePinned(ctx)
-	return b.deadlineDTO(&d), nil
+	if shared && !b.isEditorID(u.ID) {
+		return nil, apiErr{http.StatusForbidden, "Общие дедлайны добавляют только " + editorsOnly + "."}
+	}
+	d, err := b.saveManual(when, course, name, tgUser(u), shared)
+	if errors.Is(err, errTooMany) {
+		return nil, apiErr{http.StatusConflict, capitalize(err.Error()) + "."}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		b.announceManual(ctx, &d)
+		b.updatePinned(ctx)
+	}
+	out := b.deadlineDTO(&d, u.ID)
+	out.NoDM = !shared && !b.canWriteTo(u.ID)
+	return out, nil
+}
+
+// canWriteTo — может ли бот писать человеку в личку. Кто не нажимал «Старт», тому Telegram писать
+// не даёт, и напоминания о личных дедлайнах не дойдут.
+func (b *Bot) canWriteTo(id int64) bool {
+	if b.api == nil {
+		return true
+	}
+	_, err := b.api.Request(tgbotapi.NewChatAction(id, tgbotapi.ChatTyping))
+	var te *tgbotapi.Error
+	return !errors.As(err, &te) || te.Code != http.StatusForbidden && te.Code != http.StatusBadRequest
 }
 
 func (b *Bot) apiEditDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
@@ -290,18 +322,18 @@ func (b *Bot) apiEditDeadline(ctx context.Context, r *http.Request, u webapp.Use
 	if err != nil || n <= 0 {
 		return nil, apiErr{http.StatusBadRequest, "Непонятный номер дедлайна."}
 	}
-	when, course, name, err := b.deadlineInput(r)
+	when, course, name, _, err := b.deadlineInput(r)
 	if err != nil {
 		return nil, err
 	}
 	if course == "" { // предмет в форме стёрли
 		course = noCourse
 	}
-	d, err := b.editManual(ctx, n, when, course, name, tgUser(u), true)
+	d, err := b.editManual(ctx, n, when, course, name, tgUser(u), u.ID, true)
 	if err != nil {
-		return nil, apiErr{http.StatusNotFound, capitalize(err.Error()) + "."}
+		return nil, manualErr(err)
 	}
-	return b.deadlineDTO(&d), nil
+	return b.deadlineDTO(&d, u.ID), nil
 }
 
 func (b *Bot) apiDeleteDeadline(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
@@ -309,10 +341,18 @@ func (b *Bot) apiDeleteDeadline(ctx context.Context, r *http.Request, u webapp.U
 	if err != nil || n <= 0 {
 		return nil, apiErr{http.StatusBadRequest, "Непонятный номер дедлайна."}
 	}
-	if _, err := b.removeManual(ctx, n, tgUser(u), true); err != nil {
-		return nil, apiErr{http.StatusNotFound, capitalize(err.Error()) + "."}
+	if _, err := b.removeManual(ctx, n, tgUser(u), u.ID, true); err != nil {
+		return nil, manualErr(err)
 	}
 	return map[string]bool{"ok": true}, nil
+}
+
+func manualErr(err error) error {
+	code := http.StatusNotFound
+	if errors.Is(err, errSharedEdit) {
+		code = http.StatusForbidden
+	}
+	return apiErr{code, strings.TrimSuffix(capitalize(err.Error()), ".") + "."}
 }
 
 func tgUser(u webapp.User) *tgbotapi.User {

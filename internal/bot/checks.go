@@ -281,50 +281,42 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 	}
 }
 
-// sendReminders шлёт в общий чат напоминания по порогам 7д/3д/1д/3ч/1ч.
-func (b *Bot) sendReminders(ctx context.Context) {
-	loc := b.cfg.Location
-	now := b.now()
-	// В тихие часы шлём только срочные напоминания (за 3 часа и за 1 час).
-	// Остальные не отмечаем отправленными — они уйдут утром с актуальным «осталось».
-	quiet := b.cfg.GroupChatID != 0 && b.quietAt(now)
+type reminderItem struct {
+	d     storage.Deadline
+	title string
+	order int
+}
 
-	type item struct {
-		d     storage.Deadline
-		title string
-		order int
-	}
-	var items []item
-	b.store.Update(func(s *storage.State) {
-		for _, d := range s.Deadlines {
-			left := time.Unix(d.Time, 0).Sub(now)
-			if left <= 0 {
-				continue
-			}
-			// самый «срочный» наступивший порог
-			idx := -1
-			for i, r := range reminders {
-				if left <= r.d {
-					idx = i
-				}
-			}
-			if idx < 0 {
-				continue
-			}
-			if quiet && !urgentReminder[reminders[idx].key] {
-				continue
-			}
-			if !d.Sent[reminders[idx].key] {
-				items = append(items, item{*d, reminders[idx].title, idx})
-			}
-			for i := 0; i <= idx; i++ {
-				d.Sent[reminders[i].key] = true
+// takeReminders выбирает дедлайны, о которых пора напомнить, и отмечает это. Вызывать под блокировкой состояния.
+//
+// В тихие часы берём только срочные напоминания (за 3 часа и за 1 час).
+// Остальные не отмечаем отправленными — они уйдут утром с актуальным «осталось».
+func takeReminders(ds map[string]*storage.Deadline, now time.Time, quiet bool) []reminderItem {
+	var items []reminderItem
+	for _, d := range ds {
+		left := time.Unix(d.Time, 0).Sub(now)
+		if left <= 0 {
+			continue
+		}
+		// самый «срочный» наступивший порог
+		idx := -1
+		for i, r := range reminders {
+			if left <= r.d {
+				idx = i
 			}
 		}
-		s.Week.Reminders += len(items)
-	})
-	if len(items) == 0 {
-		return
+		if idx < 0 {
+			continue
+		}
+		if quiet && !urgentReminder[reminders[idx].key] {
+			continue
+		}
+		if !d.Sent[reminders[idx].key] {
+			items = append(items, reminderItem{*d, reminders[idx].title, idx})
+		}
+		for i := 0; i <= idx; i++ {
+			d.Sent[reminders[i].key] = true
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].order != items[j].order {
@@ -332,8 +324,12 @@ func (b *Bot) sendReminders(ctx context.Context) {
 		}
 		return items[i].d.Time < items[j].d.Time
 	})
+	return items
+}
+
+func reminderMessage(head string, items []reminderItem, loc *time.Location, now time.Time) (string, *tgbotapi.InlineKeyboardMarkup) {
 	var sb strings.Builder
-	sb.WriteString("⏰ <b>Напоминание о дедлайнах</b>\n")
+	sb.WriteString("⏰ <b>" + head + "</b>\n")
 	last := ""
 	var ds []*storage.Deadline
 	for _, it := range items {
@@ -345,7 +341,36 @@ func (b *Bot) sendReminders(ctx context.Context) {
 		sb.WriteString(deadlineLine(&d, loc, now) + "\n")
 		ds = append(ds, &d)
 	}
-	b.sendGroupKB(ctx, sb.String(), notifyKeyboard(ds, loc))
+	return sb.String(), notifyKeyboard(ds, loc)
+}
+
+// sendReminders напоминает по порогам 7д/3д/1д/3ч/1ч: об общих дедлайнах — в чат группы,
+// о личных — в личку тому, кто их добавил.
+func (b *Bot) sendReminders(ctx context.Context) {
+	loc := b.cfg.Location
+	now := b.now()
+	var shared []reminderItem
+	personal := map[int64][]reminderItem{}
+	b.store.Update(func(s *storage.State) {
+		shared = takeReminders(s.Deadlines, now, b.cfg.GroupChatID != 0 && b.quietAt(now))
+		s.Week.Reminders += len(shared)
+		for _, it := range takeReminders(s.Personal, now, b.quietAt(now)) {
+			personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
+		}
+		for key, d := range s.Personal {
+			if d.Time < now.Add(-48*time.Hour).Unix() {
+				delete(s.Personal, key) // давно прошёл — чистим
+			}
+		}
+	})
+	if len(shared) > 0 {
+		text, kb := reminderMessage("Напоминание о дедлайнах", shared, loc, now)
+		b.sendGroupKB(ctx, text, kb)
+	}
+	for id, items := range personal {
+		text, kb := reminderMessage("Напоминание о личных дедлайнах", items, loc, now)
+		b.sendKB(ctx, id, text, kb) // мимо ленты событий: её видят все
+	}
 }
 
 // notifyKeyboard — ссылки на задания из уведомления и кнопка со всеми дедлайнами.

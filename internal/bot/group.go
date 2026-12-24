@@ -100,7 +100,7 @@ func (b *Bot) futureDeadlines() []*storage.Deadline {
 
 // pinnedContent — текст и кнопки закреплённого сообщения.
 func (b *Bot) pinnedContent() (string, *tgbotapi.InlineKeyboardMarkup) {
-	text := strings.Replace(b.deadlinesText(), "📋 <b>Дедлайны</b>", "📌 <b>Дедлайны</b> <i>· обновляется само</i>", 1)
+	text := strings.Replace(b.deadlinesText(0), "📋 <b>Дедлайны</b>", "📌 <b>Дедлайны</b> <i>· обновляется само</i>", 1)
 	if utf8.RuneCountInString(text) > pinnedLimit {
 		r := []rune(text)[:pinnedLimit]
 		cut := string(r)

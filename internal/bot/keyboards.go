@@ -21,6 +21,8 @@ import (
 //	dl          — дедлайны
 //	menu        — главное меню
 //	st          — статус (только владелец)
+//	rm:12       — удалить свой дедлайн №12
+//	sh:12       — сделать личный дедлайн №12 общим
 //	f:…         — файлы с домашкой, см. files.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
@@ -201,7 +203,7 @@ func (b *Bot) currentWeekMonday(shift int) time.Time {
 	return mondayOf(now).AddDate(0, 0, 7*shift)
 }
 
-func (b *Bot) deadlinesScreen() screen {
+func (b *Bot) deadlinesScreen(who int64) screen {
 	loc := b.cfg.Location
 	now := time.Now().In(loc)
 	var upcoming []*storage.Deadline
@@ -213,10 +215,11 @@ func (b *Bot) deadlinesScreen() screen {
 			}
 		}
 	})
+	upcoming = append(upcoming, b.personalDeadlines(who)...)
 	sortDeadlines(upcoming)
 	rows := deadlineButtons(upcoming, loc, 5)
 	rows = append(rows, row(btn("🔄 Обновить", "dl"), btn("🗓 Сегодня", "d:today")))
-	return screen{fit(b.deadlinesText()), keyboard(rows...)}
+	return screen{fit(b.deadlinesText(who)), keyboard(rows...)}
 }
 
 func (b *Bot) menuScreen(userID int64, private bool) screen {
@@ -278,7 +281,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		}
 		sc = b.weekScreen(mondayOf(day))
 	case data == "dl":
-		sc = b.deadlinesScreen()
+		sc = b.deadlinesScreen(viewer(cq.Message.Chat, cq.From))
 	case data == "ex":
 		sc = b.examsScreen()
 	case strings.HasPrefix(data, "rm:"):
@@ -286,13 +289,23 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		if err != nil {
 			return
 		}
-		line, err := b.removeManual(ctx, n, cq.From, cq.Message.Chat.ID != b.cfg.GroupChatID)
+		line, err := b.removeManual(ctx, n, cq.From, viewer(cq.Message.Chat, cq.From), cq.Message.Chat.ID != b.cfg.GroupChatID)
 		if err != nil {
 			answer = cut(err.Error(), 190)
 			return
 		}
 		answer = "🗑 Удалено"
 		sc = screen{"🗑 <b>Дедлайн удалён</b>\n\n" + line, keyboard(row(btn("📋 Все дедлайны", "dl")))}
+	case strings.HasPrefix(data, "sh:"):
+		n, _ := strconv.Atoi(strings.TrimPrefix(data, "sh:"))
+		d, err := b.shareManual(ctx, n, cq.From, viewer(cq.Message.Chat, cq.From))
+		if err != nil {
+			answer = cut(capitalize(err.Error()), 190)
+			return
+		}
+		answer = "👥 Теперь его видит вся группа"
+		sc = screen{fmt.Sprintf("👥 <b>Общий дедлайн №%d</b>\n\n%s\n\nНапомню всей группе вместе с остальными.", n, deadlineLine(&d, loc, b.now())),
+			keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl")))}
 	case strings.HasPrefix(data, "f:"):
 		if sc, answer = b.fileCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)

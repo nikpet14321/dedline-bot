@@ -73,7 +73,7 @@ func TestWebAccess(t *testing.T) {
 	}{
 		{"GET", "/api/state", forAll}, {"GET", "/api/schedule?from=20261222&days=7", forAll}, {"GET", "/api/feed", forAll},
 		{"GET", "/api/subjects", forAll}, {"GET", "/api/subject?title=x", forAll}, {"GET", "/api/teachers?q=x", forAll}, {"GET", "/api/teacher/0", forAll},
-		{"POST", "/api/deadlines", forEditor}, {"POST", "/api/deadlines/1", forEditor}, {"POST", "/api/deadlines/1/delete", forEditor},
+		{"POST", "/api/deadlines", forMember}, {"POST", "/api/deadlines/1", forAll}, {"POST", "/api/deadlines/1/delete", forAll},
 		{"GET", "/api/grades", forAdmin}, {"GET", "/api/courses", forAdmin}, {"GET", "/api/notifications", forAdmin},
 		{"GET", "/api/status", forAdmin}, {"GET", "/api/report", forAdmin}, {"POST", "/api/check", forAdmin},
 		{"POST", "/api/pin", forAdmin}, {"POST", "/api/cookie", forAdmin}, {"POST", "/api/sso", forAdmin},
@@ -82,7 +82,7 @@ func TestWebAccess(t *testing.T) {
 		if code, _ := c.do(0, r.method, r.path, "{}"); code != 401 {
 			t.Errorf("%s без подписи: %d", r.path, code)
 		}
-		for id, level := range map[int64]access{999: forAll, 555: forEditor, adminID: forAdmin} {
+		for id, level := range map[int64]access{999: forAll, 555: forMember, adminID: forAdmin} {
 			code, _ := c.do(id, r.method, r.path, "{}")
 			if denied := code == 403; denied != (level < r.need) {
 				t.Errorf("%s %s от %d: код %d", r.method, r.path, id, code)
@@ -126,7 +126,7 @@ func TestWebDeadlines(t *testing.T) {
 	}
 
 	date := time.Now().In(b.cfg.Location).AddDate(0, 0, 10).Format("2006-01-02")
-	code, d := c.do(555, "POST", "/api/deadlines", `{"date":"`+date+`","clock":"18:30","course":"Физика","name":"Реферат <b>"}`)
+	code, d := c.do(555, "POST", "/api/deadlines", `{"date":"`+date+`","clock":"18:30","course":"Физика","name":"Реферат <b>","shared":true}`)
 	if code != 200 || d["n"] != 1.0 || d["clock"] != "18:30" || d["addedBy"] != "Аня" {
 		t.Fatalf("добавление: %d %v", code, d)
 	}

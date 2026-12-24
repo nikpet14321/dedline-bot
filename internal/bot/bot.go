@@ -146,7 +146,7 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "week", Description: "Расписание на неделю"},
 		tgbotapi.BotCommand{Command: "nextweek", Description: "Расписание на следующую неделю"},
 		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
-		tgbotapi.BotCommand{Command: "add", Description: "Добавить свой дедлайн"},
+		tgbotapi.BotCommand{Command: "add", Description: "Добавить личный дедлайн"},
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
 		tgbotapi.BotCommand{Command: "files", Description: "Домашние задания в PDF"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
@@ -346,6 +346,9 @@ func (b *Bot) isAdminID(id int64) bool {
 }
 
 func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
+	if m.Chat.ID == b.cfg.GroupChatID && m.From != nil && (m.SenderChat == nil || m.SenderChat.ID == m.Chat.ID) {
+		b.rememberMember(m.From.ID)
+	}
 	if m.Chat.IsPrivate() && b.handlePrivate(m) {
 		return
 	}
@@ -368,11 +371,11 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 	case "chatid":
 		b.reply(m, fmt.Sprintf("ID этого чата: <code>%d</code>", m.Chat.ID))
 	case "deadlines", "dl":
-		b.replyScreen(m, b.deadlinesScreen())
+		b.replyScreen(m, b.deadlinesScreen(viewer(m.Chat, m.From)))
 	case "add":
 		b.cmdAdd(ctx, m)
 	case "manual", "mine":
-		b.replyScreen(m, b.manualScreen())
+		b.replyScreen(m, b.manualScreen(viewer(m.Chat, m.From)))
 	case "edit":
 		b.cmdEdit(ctx, m)
 	case "del":
@@ -425,7 +428,7 @@ func (b *Bot) helpText(admin bool) string {
 /week — расписание на неделю
 /nextweek — на следующую неделю
 /exams — зачёты, экзамены и сколько до сессии
-/add — добавить свой дедлайн (чего нет в СДО)
+/add — добавить личный дедлайн: увидишь его только ты
 /manual — свои дедлайны
 /files — домашние задания в PDF
 /chatid — ID этого чата
@@ -433,7 +436,7 @@ func (b *Bot) helpText(admin bool) string {
 
 В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час.
 
-Чтобы поделиться домашкой, пришли мне в личку файл PDF.
+Домашку в PDF от старосты и зама скачивай через /files.
 
 Или просто жми кнопки 👇`
 	if admin {
@@ -497,7 +500,8 @@ func (b *Bot) applyCookie(ctx context.Context, value string) (problem string) {
 	return ""
 }
 
-func (b *Bot) deadlinesText() string {
+// deadlinesText — общие дедлайны и личные того, кто смотрит (0 — только общие).
+func (b *Bot) deadlinesText(who int64) string {
 	loc := b.cfg.Location
 	now := time.Now().In(loc)
 	var list []*storage.Deadline
@@ -513,6 +517,7 @@ func (b *Bot) deadlinesText() string {
 			}
 		}
 	})
+	list = append(list, b.personalDeadlines(who)...)
 	t := deadlinesByDay(list, loc, now)
 	if dead {
 		t += "\n⚠️ Нет доступа к СДО, список может быть неполным"

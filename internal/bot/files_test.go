@@ -72,6 +72,7 @@ func newFilesTest(t *testing.T) *filesTest {
 		t.Fatal(err)
 	}
 	b.api, b.out = api, nil
+	b.cfg.Editors = []int64{10, 555} // 10 — староста, 11 — обычный участник, 12 — вышел
 	b.store.Update(func(s *storage.State) {
 		s.Lessons = map[string]storage.Lesson{
 			"1": {UID: "1", Summary: "ЛК Физика", Start: "20261201T090000", End: "20261201T103000"},
@@ -129,14 +130,14 @@ func TestFilesUpload(tt *testing.T) {
 	if n := len(t.b.readyFiles()); n != 0 {
 		t.Fatalf("черновик виден: %d", n)
 	}
-	t.want(t.press(11, "f:s:1:"+subjectHash("Физика")), "только тот, кто прислал")
+	t.want(t.press(11, "f:s:1:"+subjectHash("Физика")), "Это могут только")
 	t.want(t.press(10, "f:s:1:"+subjectHash("Физика")), "Сохранено: Физика", "f:a:1", "f:x:1")
 	if f := t.b.readyFiles(); len(f) != 1 || f[0].Title != "лаба" || f[0].Author != "Аня" {
 		t.Fatalf("файлы: %+v", f)
 	}
 
-	t.want(t.pdf(11, "лаба", "", ""), "Такой файл уже есть", "Физика")
-	t.want(t.pdf(11, "дз", "АиСД: ДЗ 5", ""), "Сохранено: Алгоритмы и структуры данных", "ДЗ 5")
+	t.want(t.pdf(555, "лаба", "", ""), "Такой файл уже есть", "Физика")
+	t.want(t.pdf(555, "дз", "АиСД: ДЗ 5", ""), "Сохранено: Алгоритмы и структуры данных", "ДЗ 5")
 
 	// Свой предмет текстом; обычный текст без вопроса бот не трогает.
 	if got := t.msg(10, tgbotapi.Message{Text: "привет"}); got != "" {
@@ -151,13 +152,13 @@ func TestFilesUpload(tt *testing.T) {
 	// Не PDF, фото, чужие и группа.
 	t.want(t.msg(10, tgbotapi.Message{Document: &tgbotapi.Document{FileID: "x", FileName: "virus.pdf", MimeType: "application/x-msdownload"}}), "только PDF")
 	t.want(t.msg(10, tgbotapi.Message{Photo: []tgbotapi.PhotoSize{{FileID: "p"}}}), "нужен файл PDF")
-	t.want(t.pdf(12, "чужой", "Физика", ""), notMember)
-	t.want(t.pdf(13, "чужой", "Физика", ""), notMember)
+	t.want(t.pdf(11, "чужой", "Физика", ""), "Файлы добавляют владелец бота, староста и зам", "/files")
+	t.want(t.pdf(12, "чужой", "Физика", ""), "Файлы добавляют")
 	if got := t.msg(10, tgbotapi.Message{Chat: &tgbotapi.Chat{ID: groupID, Type: "supergroup"}, Document: &tgbotapi.Document{FileID: "g", FileName: "g.pdf"}}); got != "" {
 		t.Errorf("в группе файлы не принимаем: %s", got)
 	}
 	t.fail["getChatMember"] = `{"ok":false,"error_code":500,"description":"Internal"}`
-	t.want(t.pdf(14, "сбой", "Физика", ""), memberUnknown)
+	t.want(t.msg(14, tgbotapi.Message{Text: "/files"}), memberUnknown)
 	if n := len(t.b.readyFiles()); n != 3 {
 		t.Errorf("файлов %d, а должно быть 3", n)
 	}
@@ -191,14 +192,18 @@ func TestFilesAlbum(tt *testing.T) {
 	t.want(t.msg(11, tgbotapi.Message{Text: "/start"}), "Бот дедлайнов")
 
 	// Меню в личке.
-	t.want(t.msg(11, tgbotapi.Message{Text: "/files"}), "Физика · 3")
+	got = t.msg(11, tgbotapi.Message{Text: "/files"})
+	t.want(got, "Физика · 3")
+	if strings.Contains(got, "Занято") || strings.Contains(got, "PDF") {
+		t.Errorf("подсказка про загрузку не тому: %s", got)
+	}
 	t.want(t.press(11, "f:h:"+subjectHash("Физика")), "f:g:2")
 	t.want(t.press(11, "f:g:2"), "sendDocument|11|file-b")
 	if got = t.press(12, "f:g:2"); strings.Contains(got, "sendDocument") {
 		t.Errorf("файл ушёл постороннему: %s", got)
 	}
-	t.want(t.press(11, "f:X:1"), "только тот, кто прислал")
-	t.want(t.press(10, "f:x:1"), "Удалить?")
+	t.want(t.press(11, "f:X:1"), "Это могут только")
+	t.want(t.press(555, "f:x:1"), "Удалить?")
 	t.want(t.press(10, "f:X:1"), "Удалено")
 	t.want(t.msg(11, tgbotapi.Message{Text: "/start f1"}), "уже удалили")
 	for _, bad := range []string{"f:", "f:g", "f:g:x", "f:s:1", "f:z:1"} {
@@ -275,5 +280,94 @@ func TestWebFiles(tt *testing.T) {
 	}
 	if code, _ := t.c.do(10, "POST", "/api/files/1/delete", "{}"); code != 200 || len(t.b.readyFiles()) != 0 {
 		t.Errorf("удаление автором: %d", code)
+	}
+}
+
+func TestFilesLimits(tt *testing.T) {
+	t := newFilesTest(tt)
+	send := func(id string, size int) string {
+		return t.msg(10, tgbotapi.Message{Caption: "Физика", Document: &tgbotapi.Document{FileID: id, FileUniqueID: id, FileName: id + ".pdf", MimeType: "application/pdf", FileSize: size}})
+	}
+	t.want(send("big", maxFileSize+1), "слишком большой", "до 15 МБ")
+	for i := range 8 { // ровно 120 МБ
+		t.want(send(fmt.Sprint("f", i), maxFileSize), "Сохранено")
+	}
+	t.want(send("last", 1), "не хватает места", "занято 120 МБ из 120 МБ")
+	t.want(t.msg(10, tgbotapi.Message{Text: "/files"}), "Занято 120 МБ из 120 МБ")
+	if _, r := t.c.do(11, "GET", "/api/files", ""); r["used"] != float64(maxFilesTotal) || r["limit"] != float64(maxFilesTotal) {
+		t.Errorf("в приложении: %v из %v", r["used"], r["limit"])
+	}
+	t.press(10, "f:X:1")
+	t.want(send("last", 1), "Сохранено")
+
+	// Брошенная загрузка занимает место только сутки.
+	t.press(10, "f:X:2")
+	t.msg(10, tgbotapi.Message{Document: &tgbotapi.Document{FileID: "d", FileUniqueID: "d", FileName: "d.pdf", MimeType: "application/pdf", FileSize: maxFileSize}})
+	t.want(send("next", maxFileSize), "не хватает места")
+	t.b.clock = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	t.want(send("next", maxFileSize), "Сохранено")
+
+	for n, want := range map[int64]string{0: "0 КБ", 1: "1 КБ", 180000: "176 КБ", 1 << 20: "1 МБ", 3500000: "3,3 МБ", maxFilesTotal: "120 МБ"} {
+		if got := sizeText(n); got != want {
+			t.Errorf("%d → %q", n, got)
+		}
+	}
+}
+
+// Участник добавляет в приложении дедлайн только для себя, общий — только староста.
+func TestWebPersonalDeadlines(tt *testing.T) {
+	t := newFilesTest(tt)
+	date := time.Now().AddDate(0, 0, 10).Format("2006-01-02")
+	body := `{"date":"` + date + `","clock":"18:30","name":"Реферат"}`
+	shared := strings.Replace(body, "{", `{"shared":true,`, 1)
+	if code, _ := t.c.do(12, "POST", "/api/deadlines", body); code != 403 {
+		t.Errorf("посторонний добавил: %d", code)
+	}
+	if code, _ := t.c.do(11, "POST", "/api/deadlines", shared); code != 403 {
+		t.Errorf("участник добавил общий: %d", code)
+	}
+	t.take()
+	if code, d := t.c.do(11, "POST", "/api/deadlines", body); code != 200 || d["canEdit"] != true || d["personal"] != true || d["noDM"] != nil {
+		t.Fatalf("участник не добавил: %d %v", code, d)
+	}
+	if got := t.take(); strings.Contains(got, fmt.Sprint(groupID)) {
+		t.Errorf("личное ушло в группу: %s", got)
+	}
+	count := func(id int64) int {
+		_, r := t.c.do(id, "GET", "/api/state", "")
+		return len(r["deadlines"].([]any))
+	}
+	for id, want := range map[int64]int{11: 1, 10: 0, 12: 0, 555: 0, adminID: 0} {
+		if got := count(id); got != want {
+			t.Errorf("%d видит %d", id, got)
+		}
+	}
+	for _, id := range []int64{10, 12, adminID} {
+		if code, _ := t.c.do(id, "POST", "/api/deadlines/1", body); code != 404 {
+			t.Errorf("%d изменил чужой: %d", id, code)
+		}
+		if code, _ := t.c.do(id, "POST", "/api/deadlines/1/delete", "{}"); code != 404 {
+			t.Errorf("%d удалил чужой: %d", id, code)
+		}
+	}
+	if code, _ := t.c.do(11, "POST", "/api/deadlines/1/delete", "{}"); code != 200 || count(11) != 0 {
+		t.Errorf("хозяин не удалил: %d", code)
+	}
+
+	t.take()
+	if code, d := t.c.do(10, "POST", "/api/deadlines", shared); code != 200 || d["personal"] != nil {
+		t.Fatalf("староста не добавил общий: %d %v", code, d)
+	}
+	t.want(t.take(), fmt.Sprintf("sendMessage|%d", groupID))
+	if count(12) != 1 {
+		t.Error("общий видят все")
+	}
+	if code, _ := t.c.do(11, "POST", "/api/deadlines/2/delete", "{}"); code != 403 {
+		t.Errorf("участник удалил общий: %d", code)
+	}
+
+	t.fail["sendChatAction"] = `{"ok":false,"error_code":403,"description":"Forbidden: bot can't initiate conversation with a user"}`
+	if code, d := t.c.do(11, "POST", "/api/deadlines", body); code != 200 || d["noDM"] != true {
+		t.Errorf("закрытая личка: %d %v", code, d)
 	}
 }

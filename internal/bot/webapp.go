@@ -182,7 +182,7 @@ type access int
 
 const (
 	forAll    access = iota // любой, кто открыл приложение через бота (как и команды бота)
-	forEditor               // владелец и редакторы
+	forMember               // участники чата группы
 	forAdmin                // только владелец
 )
 
@@ -215,9 +215,9 @@ func (b *Bot) webHandler() http.Handler {
 		"GET /api/files":                 b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
 		"POST /api/files/{id}/send":      b.guard(forAll, b.apiSendFile),
 		"POST /api/files/{id}/delete":    b.guard(forAll, b.apiDeleteFile),
-		"POST /api/deadlines":            b.guard(forEditor, b.apiAddDeadline),
-		"POST /api/deadlines/{n}":        b.guard(forEditor, b.apiEditDeadline),
-		"POST /api/deadlines/{n}/delete": b.guard(forEditor, b.apiDeleteDeadline),
+		"POST /api/deadlines":            b.guard(forMember, b.apiAddDeadline),
+		"POST /api/deadlines/{n}":        b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
+		"POST /api/deadlines/{n}/delete": b.guard(forAll, b.apiDeleteDeadline),
 		"GET /api/grades":                b.guard(forAdmin, b.apiGrades),
 		"GET /api/courses":               b.guard(forAdmin, b.apiCourses),
 		"GET /api/notifications":         b.guard(forAdmin, b.apiNotifications),
@@ -249,10 +249,15 @@ func (b *Bot) guard(need access, fn apiFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": msg})
 			return
 		}
-		if need == forAdmin && !b.isAdminID(u.ID) || need == forEditor && !b.isEditorID(u.ID) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Это доступно только владельцу бота" +
-				map[bool]string{true: " и редакторам"}[need == forEditor] + "."})
+		if need == forAdmin && !b.isAdminID(u.ID) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Это доступно только владельцу бота."})
 			return
+		}
+		if need == forMember {
+			if problem := b.memberProblem(u.ID); problem != "" {
+				writeJSON(w, map[string]int{notMember: http.StatusForbidden, memberUnknown: http.StatusBadGateway}[problem], map[string]string{"error": problem})
+				return
+			}
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		ctx := r.Context()
