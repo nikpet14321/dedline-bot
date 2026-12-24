@@ -25,8 +25,8 @@ import (
 
 const (
 	maxFreeText     = 500
-	maxParsedPerDay = 10 // дедлайнов обычным текстом, которые ИИ разбирает одному человеку за день
-	maxAskedPerDay  = 10 // вопросов о расписании от одного человека за день
+	maxParsedPerDay = 10 // дедлайнов обычным текстом, которые ИИ разбирает одному человеку за день; владелец может поменять
+	maxAskedPerDay  = 10 // вопросов о расписании от одного человека за день; владелец может поменять
 	guessTTL        = 24 * time.Hour
 	maxGuesses      = 200
 )
@@ -43,6 +43,14 @@ type guesses struct {
 	mu   sync.Mutex
 	seq  int
 	list map[int]guess
+}
+
+func errParseLimit(n int) error {
+	return apiErr{http.StatusTooManyRequests, fmt.Sprintf("Обычным текстом можно добавить до %d %s в день, на сегодня всё. Дальше заполни поля сам или напиши /add.", n, plural(n, "дедлайна", "дедлайнов", "дедлайнов"))}
+}
+
+func errAskLimit(n int) error {
+	return apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно до %d %s в день, на сегодня всё. Завтра спрашивай снова.", n, plural(n, "вопроса", "вопросов", "вопросов"))}
 }
 
 func (g *guesses) add(x guess) int {
@@ -86,8 +94,6 @@ const askHint = "\n\nЕщё можно спросить о расписании 
 
 var (
 	errNoAI       = apiErr{http.StatusConflict, "Разбор текста сейчас не работает. Заполни поля сам."}
-	errParseLimit = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Обычным текстом можно добавить до %d дедлайнов в день, на сегодня всё. Дальше заполни поля сам или напиши /add.", maxParsedPerDay)}
-	errAskLimit   = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно до %d вопросов в день, на сегодня всё. Завтра спрашивай снова.", maxAskedPerDay)}
 	errGroupLimit = apiErr{http.StatusTooManyRequests, "На сегодня закончился лимит ИИ на всю группу. Дедлайн можно добавить командой /add, пары и сроки есть в /week и /deadlines."}
 	errNoDeadline = apiErr{http.StatusUnprocessableEntity, "Не понял, что и когда сдать. Напиши срок и задание, например: «в пятницу реферат по физике»."}
 	errSecretText = apiErr{http.StatusBadRequest, "В тексте есть ссылка или длинный код, такое ИИ не отправляю. Напиши словами."}
@@ -115,7 +121,8 @@ func (b *Bot) readFreeText(ctx context.Context, user int64, text string) (guess,
 	case !b.aiOn():
 		return guess{}, errNoAI
 	}
-	if err := b.countAI(user, "", maxParsedPerDay, errParseLimit); err != nil {
+	limit := b.parseLimit()
+	if err := b.countAI(user, "", limit, errParseLimit(limit)); err != nil {
 		return guess{}, err
 	}
 	subjects := b.fileSubjects()
@@ -167,7 +174,7 @@ func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error
 		switch {
 		case s.AIParsed[key] >= limit:
 			err = over
-		case b.aiUsed(s) >= b.cfg.AIDailyLimit:
+		case b.aiUsed(s) >= b.aiLimit():
 			err = errGroupLimit
 		default:
 			s.AIParsed[key]++

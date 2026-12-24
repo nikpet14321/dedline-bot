@@ -178,8 +178,8 @@ a { color: var(--link); }
 .dl p { font-size: 14px; color: var(--muted); margin-top: 2px; }
 .u-hot { --u: var(--hot); } .u-warm { --u: var(--warm); } .u-calm { --u: var(--link); }
 /* фитиль: пять напоминаний бота, сгоревшие — уже пройдены */
-.fuse { display: grid; grid-template-columns: 5fr 4fr 3fr 2fr 1.4fr; gap: 4px; margin-top: 11px; }
-.fuse i { height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 13%, transparent); }
+.fuse { display: flex; gap: 4px; margin-top: 11px; }
+.fuse i { flex: var(--w) 1 0; height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 13%, transparent); }
 .fuse i.gone { background: var(--u); }
 .fuse-key { margin: 16px 0 10px; background: var(--soft); border-radius: var(--ri); padding: 4px 15px; }
 .fuse-key li { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; font-size: 15px; }
@@ -330,6 +330,10 @@ details[open] > summary svg { transform: rotate(90deg); }
 /* настройки бота */
 .two.even { grid-template-columns: 1fr 1fr; }
 .hours { padding: 14px 16px 16px; }
+.option { padding: 12px 16px 14px; }
+.option > p { font-size: 14px; color: var(--muted); margin: 0 0 10px; }
+.option .quick { margin: 0; }
+.list + .note.bar { margin-top: 10px; }
 .link { color: var(--link); }
 /* поддержка и предложка */
 .two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }

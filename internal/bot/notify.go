@@ -19,8 +19,14 @@ import (
 	"dedline-bot/internal/webapp"
 )
 
-// markNames — отметки в порядке reminders, для кнопок и приложения.
-var markNames = map[string]string{"7d": "7 дней", "3d": "3 дня", "1d": "1 день", "3h": "3 часа", "1h": "1 час"}
+// markNames — отметки, которые человек может выбрать, для кнопок и приложения.
+var markNames = func() map[string]string {
+	names := map[string]string{}
+	for _, m := range reminders {
+		names[m.key] = m.name
+	}
+	return names
+}()
 
 const noSubject = "Без предмета" // так показываем noCourse: общие дедлайны, где предмет не указали
 

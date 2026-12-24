@@ -103,10 +103,6 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	for _, o := range upcomingControls(lessons, now, loc, examsHorizon) {
 		exams = append(exams, examDTO{Day: o.Start.Format(dateKey), Start: o.Start.Unix(), Clock: o.Start.Format("15:04"), lessonDTO: newLessonDTO(o.Lesson)})
 	}
-	marks := []map[string]any{}
-	for _, r := range reminders {
-		marks = append(marks, map[string]any{"key": r.key, "sec": int(r.d.Seconds()), "urgent": urgentReminder[r.key]})
-	}
 	var dead bool
 	var checked time.Time
 	var group string
@@ -140,15 +136,27 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		"sdoURL":    b.cfg.SDOURL,
 		"sdoDead":   dead || !b.hasSession(),
 		"checkedAt": unixOrZero(checked),
-		"reminders": marks,
+		"reminders": marksDTO(reminders),      // для личных дедлайнов
+		"marks":     marksDTO(b.groupMarks()), // для общих
+		"night":     b.nightMarks(),
+		"examWhen":  b.examWhen(),
+		"schedDays": b.scheduleDays(),
 		"ai":        b.aiOn(),
-		"askLimit":  maxAskedPerDay,
+		"askLimit":  b.askLimit(),
 		"quiet":     b.quietText(),
 		"muted":     b.mutedKinds(),
 		"deadlines": deadlines,
 		"exams":     exams,
 		"session":   b.sessionDTO(weeks, now),
 	}, nil
+}
+
+func marksDTO(marks []mark) []map[string]any {
+	list := []map[string]any{}
+	for _, m := range marks {
+		list = append(list, map[string]any{"title": "За " + m.name, "sec": int(m.d.Seconds())})
+	}
+	return list
 }
 
 func unixOrZero(t time.Time) int64 {

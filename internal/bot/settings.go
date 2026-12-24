@@ -1,15 +1,19 @@
 package bot
 
-// Настройки, которые владелец меняет в приложении: староста и зам, тихие часы, виды сообщений в группу.
-// Они важнее значений из .env и действуют сразу, без перезапуска.
+// Настройки, которые владелец меняет в приложении: староста и зам, тихие часы, что и когда писать в группу
+// и ему самому, лимиты ИИ. Они важнее значений из .env и действуют сразу, без перезапуска.
+// Токенов, cookie и ключей здесь быть не должно.
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
@@ -24,18 +28,54 @@ const (
 	muteRemind   = "remind"
 	muteExams    = "exams"
 	muteSchedule = "schedule"
+	muteManual   = "manual"
 
-	maxEditors = 20
+	tellGrades   = "my_grades"
+	tellCourses  = "my_courses"
+	tellBell     = "my_bell"
+	tellSchedule = "my_schedule"
+	tellRemoved  = "my_removed"
+	tellReport   = "my_report"
+	tellDown     = "my_down"
+
+	maxEditors    = 20
+	maxUserLimit  = 200  // больше обращений к ИИ на человека в день не поставить
+	maxGroupLimit = 2000 // и на всю группу
+
+	defScheduleDays = 2 // сегодня и завтра
 )
 
+type msgKind struct{ id, title, text string }
+
 // groupKinds — виды сообщений в группу, которые можно выключить.
-var groupKinds = []struct{ id, title, text string }{
+var groupKinds = []msgKind{
 	{muteNew, "Новые задания", "Когда в СДО появилось задание или тест"},
 	{muteMoved, "Переносы сроков", "Когда преподаватель сдвинул срок в СДО"},
-	{muteRemind, "Напоминания о дедлайнах", "За 7 дней, 3 дня, день, 3 часа и час"},
-	{muteExams, "Зачёты и экзамены", "За 7 дней, 3 дня и накануне"},
-	{muteSchedule, "Изменения расписания", "Только на сегодня и завтра"},
+	{muteManual, "Дедлайны от старосты", "Когда общий дедлайн добавили, изменили или удалили"},
+	{muteRemind, "Напоминания о дедлайнах", ""},
+	{muteExams, "Зачёты и экзамены", ""},
+	{muteSchedule, "Изменения расписания", ""},
 }
+
+// ownerKinds — что бот пишет владельцу в личку и что можно выключить. О потере доступа к СДО и ошибках
+// бот пишет всегда: без этого он перестанет работать незаметно.
+var ownerKinds = []msgKind{
+	{tellGrades, "Оценки", "Когда в СДО поставили или изменили оценку"},
+	{tellCourses, "Изменения в курсах", "Новые и удалённые материалы в СДО"},
+	{tellBell, "Уведомления СДО", "То, что приходит в колокольчик"},
+	{tellSchedule, "Все изменения расписания", "На весь семестр, а не только на ближайшие дни"},
+	{tellRemoved, "Пропавшие дедлайны", "Когда задание исчезло из календаря СДО"},
+	{tellReport, "Отчёт за неделю", "По воскресеньям в 20:00"},
+	{tellDown, "Перерывы в работе", "Когда бот снова заработал после паузы"},
+}
+
+// Что предлагает приложение. Сервер принимает любые часы и дни из этих списков, а лимиты — в пределах max….
+var (
+	examHours    = []int{7, 8, 9, 10, 12, 15, 18}
+	scheduleSpan = []int{1, 2, 3, 7}
+	userLimits   = []int{3, 5, 10, 20, 50}
+	groupLimits  = []int{50, 100, 200, 500}
+)
 
 func (b *Bot) loadSettings() {
 	b.store.View(func(s *storage.State) { b.applySettings(s.Settings) })
@@ -82,10 +122,138 @@ func (b *Bot) mutedKinds() []string {
 	return list
 }
 
+// ---------- за сколько напоминать ----------
+
+func (b *Bot) markOn(key string) bool {
+	if on, ok := b.prefs().Marks[key]; ok {
+		return on
+	}
+	return !extraMark[key]
+}
+
+// groupMarks — отметки, по которым бот напоминает в группе, от ранних к срочным.
+func (b *Bot) groupMarks() []mark {
+	return slices.DeleteFunc(slices.Clone(allMarks), func(m mark) bool { return !b.markOn(m.key) })
+}
+
+// urgentAtNight — такое напоминание уходит в группу и в тихие часы.
+func (b *Bot) urgentAtNight(key string) bool { return urgentReminder[key] && !b.prefs().NightSilent }
+
+// nightMarks — «3 часа и 1 час»: какие напоминания приходят в группу в тихие часы. Пусто — никакие.
+func (b *Bot) nightMarks() string {
+	return joinAnd(markTitles(slices.DeleteFunc(b.groupMarks(), func(m mark) bool { return !b.urgentAtNight(m.key) })))
+}
+
+func markTitles(marks []mark) (names []string) {
+	for _, m := range marks {
+		names = append(names, m.name)
+	}
+	return names
+}
+
+func joinAnd(list []string) string {
+	if len(list) < 2 {
+		return strings.Join(list, "")
+	}
+	return strings.Join(list[:len(list)-1], ", ") + " и " + list[len(list)-1]
+}
+
+// remindWhen — «за 7 дней, 3 дня, 1 день, 3 часа и 1 час».
+func (b *Bot) remindWhen() string { return "за " + joinAnd(markTitles(b.groupMarks())) }
+
+func (b *Bot) examMarkOn(days int) bool {
+	if on, ok := b.prefs().ExamMarks[days]; ok {
+		return on
+	}
+	return !extraExamMark[days]
+}
+
+func examMarkName(days int) string {
+	if days == 1 {
+		return "накануне"
+	}
+	return daysWord(days)
+}
+
+// examWhen — «за 7 дней, 3 дня и накануне».
+func (b *Bot) examWhen() string {
+	var names []string
+	for _, d := range examMarks {
+		if b.examMarkOn(d) {
+			names = append(names, examMarkName(d))
+		}
+	}
+	if len(names) == 1 && b.examMarkOn(1) {
+		return names[0]
+	}
+	return "за " + joinAnd(names)
+}
+
+func orDefault(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func (b *Bot) examHour() int     { return orDefault(b.prefs().ExamHour, examRemindHour) }
+func (b *Bot) scheduleDays() int { return orDefault(b.prefs().ScheduleDays, defScheduleDays) }
+func (b *Bot) askLimit() int     { return orDefault(b.prefs().AskLimit, maxAskedPerDay) }
+func (b *Bot) parseLimit() int   { return orDefault(b.prefs().ParseLimit, maxParsedPerDay) }
+func (b *Bot) aiLimit() int      { return orDefault(b.prefs().AILimit, b.cfg.AIDailyLimit) }
+
+// spanText — на какие дни бот пишет группе об изменениях расписания.
+func spanText(days int) string {
+	switch days {
+	case 1:
+		return "только на сегодня"
+	case 2:
+		return "только на сегодня и завтра"
+	}
+	return "на ближайшие " + daysWord(days)
+}
+
+// kindInfo описывает вид сообщений; у некоторых описание зависит от настроек.
+func (b *Bot) kindInfo(k msgKind) string {
+	switch k.id {
+	case muteRemind:
+		return capitalize(b.remindWhen())
+	case muteExams:
+		return capitalize(b.examWhen())
+	case muteSchedule:
+		return capitalize(spanText(b.scheduleDays()))
+	}
+	return k.text
+}
+
+// groupHelp — что приходит в чат группы, для /help. Выключенного там нет.
+func (b *Bot) groupHelp() string {
+	var parts []string
+	for _, p := range [][2]string{{muteNew, "новые задания"}, {muteMoved, "переносы сроков"}, {muteRemind, "напоминания о дедлайнах " + b.remindWhen()}} {
+		if !b.muted(p[0]) {
+			parts = append(parts, p[1])
+		}
+	}
+	text := ""
+	if len(parts) > 0 {
+		text = "В чат группы приходят " + joinAnd(parts) + "."
+	}
+	if !b.muted(muteExams) {
+		text = strings.TrimSpace(text + " О зачётах и экзаменах бот напоминает в чате группы " + b.examWhen() + ".")
+	}
+	if text == "" {
+		return ""
+	}
+	return text + "\n\n"
+}
+
+// ---------- сохранение ----------
+
 // saveSettings меняет настройки. fn получает копию: старые списки могут читать прямо сейчас.
 func (b *Bot) saveSettings(fn func(s *storage.Settings)) error {
 	return b.store.Update(func(s *storage.State) {
 		next := s.Settings
+		next.Muted, next.Marks, next.ExamMarks = maps.Clone(next.Muted), maps.Clone(next.Marks), maps.Clone(next.ExamMarks)
 		fn(&next)
 		s.Settings = next
 		b.applySettings(next)
@@ -102,9 +270,27 @@ type personDTO struct {
 func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, error) {
 	p := b.prefs()
 	from, to := b.quietHours()
-	kinds := []map[string]any{}
-	for _, k := range groupKinds {
-		kinds = append(kinds, map[string]any{"id": k.id, "title": k.title, "text": k.text, "on": !b.muted(k.id)})
+	list := func(kinds []msgKind) []map[string]any {
+		out := []map[string]any{}
+		for _, k := range kinds {
+			out = append(out, map[string]any{"id": k.id, "title": k.title, "text": b.kindInfo(k), "on": !b.muted(k.id)})
+		}
+		return out
+	}
+	marks, examList := []map[string]any{}, []map[string]any{}
+	for _, m := range allMarks {
+		marks = append(marks, map[string]any{"key": m.key, "title": m.name, "on": b.markOn(m.key)})
+	}
+	for _, d := range examMarks {
+		examList = append(examList, map[string]any{"key": d, "title": capitalize(examMarkName(d)), "on": b.examMarkOn(d)})
+	}
+	var aiInfo any // ИИ не настроен в .env — и менять нечего
+	if b.ai != nil {
+		aiInfo = map[string]any{"on": b.aiOn(), "limits": []map[string]any{
+			{"key": "ask", "title": "Вопросов на человека в день", "choice": newChoice(b.askLimit(), userLimits)},
+			{"key": "parse", "title": "Дедлайнов обычным текстом на человека в день", "choice": newChoice(b.parseLimit(), userLimits)},
+			{"key": "group", "title": "Всего обращений на группу в день", "choice": newChoice(b.aiLimit(), groupLimits)},
+		}}
 	}
 	people := []personDTO{}
 	for _, e := range b.editors() {
@@ -116,8 +302,40 @@ func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, err
 	return map[string]any{
 		"editors": people, "suggest": b.suggestEditors(),
 		"quietOn": from != to, "from": clockText(from), "to": clockText(to),
-		"kinds": kinds, "changed": p.Editors != nil || p.Quiet != nil || len(b.mutedKinds()) > 0,
+		"kinds": list(groupKinds), "owner": list(ownerKinds),
+		"marks": marks, "examMarks": examList, "night": !p.NightSilent,
+		"examHour": newChoice(b.examHour(), examHours), "scheduleDays": newChoice(b.scheduleDays(), scheduleSpan),
+		"ai": aiInfo, "changed": !reflect.DeepEqual(p, storage.Settings{}),
 	}, nil
+}
+
+// choice — текущее значение и варианты для кнопок. Своё значение (например, из .env) тоже видно среди вариантов.
+type choice struct {
+	Value   int   `json:"value"`
+	Options []int `json:"options"`
+}
+
+func newChoice(v int, options []int) choice {
+	if !slices.Contains(options, v) {
+		options = append(slices.Clone(options), v)
+		slices.Sort(options)
+	}
+	return choice{v, options}
+}
+
+// setOverride запоминает отметку, только если она отличается от обычной.
+func setOverride[K comparable](m map[K]bool, key K, on, def bool) map[K]bool {
+	delete(m, key)
+	if on != def {
+		if m == nil {
+			m = map[K]bool{}
+		}
+		m[key] = on
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 func clockText(m int) string { return fmt.Sprintf("%02d:%02d", m/60, m%60) }
@@ -153,19 +371,40 @@ func (b *Bot) suggestEditors() []personDTO {
 	return list
 }
 
+// override — что записать в настройки: обычное значение не храним.
+func override(v, def int) int {
+	if v == def {
+		return 0
+	}
+	return v
+}
+
 // apiSaveSettings меняет что-то одно и возвращает все настройки заново.
 func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
 	var in struct {
 		Quiet *string         `json:"quiet"` // «23:00-08:00» или «off»
-		Kinds map[string]bool `json:"kinds"` // вид сообщений → включён
+		Kinds map[string]bool `json:"kinds"` // вид сообщений → включён, и в группу, и владельцу
 		Add   string          `json:"add"`   // Telegram ID нового старосты или зама
 		Drop  int64           `json:"drop"`
-		Reset bool            `json:"reset"` // вернуть всё как в .env
+		Reset bool            `json:"reset"` // вернуть всё как было вначале
+
+		Mark     string `json:"mark"`     // отметка дедлайнов: "7d"
+		ExamMark int    `json:"examMark"` // отметка экзаменов: за сколько дней
+		Set      bool   `json:"set"`      // включить mark или examMark
+
+		Night        *bool  `json:"night"` // срочные напоминания в тихие часы
+		ExamHour     *int   `json:"examHour"`
+		ScheduleDays *int   `json:"scheduleDays"`
+		AI           *bool  `json:"ai"`
+		Limit        string `json:"limit"` // ask, parse или group
+		Value        int    `json:"value"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
 	bad := func(msg string) (any, error) { return nil, apiErr{http.StatusBadRequest, msg} }
+	b.settingsMu.Lock()
+	defer b.settingsMu.Unlock()
 	var change func(s *storage.Settings)
 	switch {
 	case in.Reset:
@@ -180,14 +419,63 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		}
 		change = func(s *storage.Settings) { s.Quiet = &[2]int{from, to} }
 	case len(in.Kinds) > 0:
-		muted := map[string]bool{}
-		for _, k := range groupKinds {
-			on, given := in.Kinds[k.id]
-			if given && !on || !given && b.muted(k.id) {
-				muted[k.id] = true
+		change = func(s *storage.Settings) {
+			for _, k := range slices.Concat(groupKinds, ownerKinds) {
+				if on, given := in.Kinds[k.id]; given {
+					s.Muted = setOverride(s.Muted, k.id, !on, false)
+				}
 			}
 		}
-		change = func(s *storage.Settings) { s.Muted = muted }
+	case in.Mark != "":
+		if !slices.ContainsFunc(allMarks, func(m mark) bool { return m.key == in.Mark }) {
+			return bad("Такой отметки нет.")
+		}
+		if left := b.groupMarks(); !in.Set && len(left) == 1 && left[0].key == in.Mark {
+			return bad("Оставь хотя бы одну отметку или выключи напоминания о дедлайнах.")
+		}
+		change = func(s *storage.Settings) { s.Marks = setOverride(s.Marks, in.Mark, in.Set, !extraMark[in.Mark]) }
+	case in.ExamMark != 0:
+		if !slices.Contains(examMarks, in.ExamMark) {
+			return bad("Такой отметки нет.")
+		}
+		if !in.Set && !slices.ContainsFunc(examMarks, func(d int) bool { return d != in.ExamMark && b.examMarkOn(d) }) {
+			return bad("Оставь хотя бы одну отметку или выключи напоминания о зачётах и экзаменах.")
+		}
+		change = func(s *storage.Settings) {
+			s.ExamMarks = setOverride(s.ExamMarks, in.ExamMark, in.Set, !extraExamMark[in.ExamMark])
+		}
+	case in.Night != nil:
+		change = func(s *storage.Settings) { s.NightSilent = !*in.Night }
+	case in.ExamHour != nil:
+		if !slices.Contains(examHours, *in.ExamHour) {
+			return bad("Выбери время из списка.")
+		}
+		change = func(s *storage.Settings) { s.ExamHour = override(*in.ExamHour, examRemindHour) }
+	case in.ScheduleDays != nil:
+		if !slices.Contains(scheduleSpan, *in.ScheduleDays) {
+			return bad("Выбери число дней из списка.")
+		}
+		change = func(s *storage.Settings) { s.ScheduleDays = override(*in.ScheduleDays, defScheduleDays) }
+	case in.AI != nil:
+		change = func(s *storage.Settings) { s.AIOff = !*in.AI }
+	case in.Limit != "":
+		top := maxUserLimit
+		if in.Limit == "group" {
+			top = maxGroupLimit
+		}
+		if in.Value < 1 || in.Value > top {
+			return bad(fmt.Sprintf("Лимит может быть от 1 до %d.", top))
+		}
+		switch in.Limit {
+		case "ask":
+			change = func(s *storage.Settings) { s.AskLimit = override(in.Value, maxAskedPerDay) }
+		case "parse":
+			change = func(s *storage.Settings) { s.ParseLimit = override(in.Value, maxParsedPerDay) }
+		case "group":
+			change = func(s *storage.Settings) { s.AILimit = override(in.Value, b.cfg.AIDailyLimit) }
+		default:
+			return bad("Такого лимита нет.")
+		}
 	case in.Add != "":
 		id, err := strconv.ParseInt(clean(in.Add), 10, 64)
 		if err != nil || id <= 0 {

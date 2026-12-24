@@ -96,7 +96,7 @@ func TestSettings(tt *testing.T) {
 	ctx := context.Background()
 	t.post(10, "settings", `{"reset":true}`, 403)
 	code, r := t.c.do(adminID, "GET", "/api/settings", "")
-	if raw := fmt.Sprint(r); code != 200 || !strings.Contains(raw, "Имя") || !strings.Contains(raw, "Олег") || strings.Contains(raw, "Ира") || strings.Contains(raw, "бот") || r["changed"] != false {
+	if raw := fmt.Sprint(r["editors"], r["suggest"]); code != 200 || !strings.Contains(raw, "Имя") || !strings.Contains(raw, "Олег") || strings.Contains(raw, "Ира") || strings.Contains(raw, "бот") || r["changed"] != false {
 		t.Errorf("настройки: %d %v", code, r)
 	}
 

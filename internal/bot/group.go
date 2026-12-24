@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -250,7 +251,7 @@ func (b *Bot) repin(ctx context.Context) (string, bool) {
 	return "📌 Закрепил список дедлайнов в группе. Дальше буду обновлять его сам.", true
 }
 
-// ---------- изменения расписания на сегодня и завтра ----------
+// ---------- изменения расписания на ближайшие дни ----------
 
 // pairLabel — «2 пара · 10:40 · 📖 Матанализ».
 func pairLabel(o schedule.Occurrence) string {
@@ -343,24 +344,29 @@ func orDash(s string) string {
 	return s
 }
 
-// scheduleGroupNotice — сообщение в группу об изменениях на сегодня и завтра (пустое, если их нет).
+// scheduleGroupNotice — сообщение в группу об изменениях на ближайшие дни (пустое, если их нет).
 func (b *Bot) scheduleGroupNotice(old, cur map[string]storage.Lesson) (string, *tgbotapi.InlineKeyboardMarkup) {
 	loc := b.cfg.Location
 	now := b.now()
 	today := startOfDay(now)
 	var sb strings.Builder
 	var buttons []tgbotapi.InlineKeyboardButton
-	for i, name := range []string{"Сегодня", "Завтра"} {
+	for i := range b.scheduleDays() {
 		day := today.AddDate(0, 0, i)
+		name, title := day.Format("02.01"), capitalize(dayTitle(day))
+		if i < 2 {
+			name = []string{"Сегодня", "Завтра"}[i]
+			title = name + ", " + strings.ToLower(title)
+		}
 		ch := dayChanges(old, cur, day, now, loc)
 		if len(ch) == 0 {
 			continue
 		}
-		fmt.Fprintf(&sb, "\n<b>%s, %s:</b>\n%s\n", name, strings.ToLower(dayTitle(day)), strings.Join(ch, "\n"))
+		fmt.Fprintf(&sb, "\n<b>%s:</b>\n%s\n", title, strings.Join(ch, "\n"))
 		buttons = append(buttons, btn("🗓 "+name, "d:"+day.Format(dateKey)))
 	}
 	if sb.Len() == 0 {
 		return "", nil
 	}
-	return "🔔 <b>Изменения в расписании</b>\n" + sb.String(), keyboard(row(buttons...))
+	return "🔔 <b>Изменения в расписании</b>\n" + sb.String(), keyboard(slices.Collect(slices.Chunk(buttons, 3))...)
 }

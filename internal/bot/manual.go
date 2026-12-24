@@ -283,6 +283,9 @@ func (b *Bot) saveManual(when time.Time, course, name string, by *tgbotapi.User,
 }
 
 func (b *Bot) announceManual(ctx context.Context, d *storage.Deadline) {
+	if b.muted(muteManual) {
+		return
+	}
 	b.postGroup(ctx, fmt.Sprintf("✍️ <b>Новый дедлайн</b> (добавил(а) %s)\n\n%s", esc(d.AddedBy), deadlineLine(d, b.cfg.Location, b.now())),
 		keyboard(row(btn("📋 Все дедлайны", "dl"))))
 }
@@ -412,7 +415,7 @@ func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, nam
 	if cur.Kind == personalKind || old.Time == cur.Time && old.Name == cur.Name && old.Course == cur.Course {
 		return cur, nil
 	}
-	if announce {
+	if announce && !b.muted(muteManual) {
 		loc := b.cfg.Location
 		text := fmt.Sprintf("✏️ <b>Дедлайн изменён</b> (изменил(а) %s)\n\n%s", esc(userName(by)), deadlineLine(&cur, loc, b.now()))
 		if old.Time != cur.Time {
@@ -527,7 +530,7 @@ func (b *Bot) removeManual(ctx context.Context, n int, by *tgbotapi.User, who in
 	if d.Kind == personalKind {
 		return line, nil
 	}
-	if announce {
+	if announce && !b.muted(muteManual) {
 		b.postGroup(ctx, fmt.Sprintf("❌ <b>Дедлайн отменён</b> (удалил(а) %s)\n\n%s", esc(userName(by)), line), nil)
 	}
 	b.updatePinned(ctx)
