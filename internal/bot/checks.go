@@ -352,7 +352,7 @@ func (b *Bot) sendReminders(ctx context.Context) {
 	var shared []reminderItem
 	personal := map[int64][]reminderItem{}
 	b.store.Update(func(s *storage.State) {
-		shared = takeReminders(s.Deadlines, now, b.cfg.GroupChatID != 0 && b.quietAt(now))
+		shared = takeReminders(s.Deadlines, now, b.groupID() != 0 && b.quietAt(now))
 		s.Week.Reminders += len(shared)
 		for _, it := range takeReminders(s.Personal, now, b.quietAt(now)) {
 			personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
@@ -549,7 +549,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		return
 	}
 	// Группе — только то, что касается сегодня и завтра; полный список — владельцу.
-	if b.cfg.GroupChatID != 0 {
+	if b.groupID() != 0 {
 		if text, kb := b.scheduleGroupNotice(oldLessons, lessons); text != "" {
 			b.postGroup(ctx, text, kb)
 		}

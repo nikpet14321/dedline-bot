@@ -598,15 +598,21 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 		}
 
 		chat := []statusRow{{"ID чата группы", "не задан", "bad"}}
-		if b.cfg.GroupChatID != 0 {
+		if b.groupID() != 0 {
 			pin := statusRow{"Закреп", "ещё не создан", ""}
-			if s.PinnedID != 0 && s.PinnedChat == b.cfg.GroupChatID {
+			if s.PinnedID != 0 && s.PinnedChat == b.groupID() {
 				pin = statusRow{"Закреп", "обновляется", "ok"}
 				if s.PinWarned {
 					pin = statusRow{"Закреп", "нет права закреплять", "bad"}
 				}
 			}
-			chat = []statusRow{{"ID чата группы", strconv.FormatInt(b.cfg.GroupChatID, 10), ""}, pin}
+			topic := "общий чат"
+			if s.TopicID != 0 && s.TopicChat == b.groupID() {
+				if topic = s.TopicName; topic == "" {
+					topic = "№" + strconv.Itoa(s.TopicID)
+				}
+			}
+			chat = []statusRow{{"ID чата группы", strconv.FormatInt(b.groupID(), 10), ""}, {"Тема", topic, ""}, pin}
 		}
 		if q := b.quietText(); q != "" {
 			chat = append(chat, statusRow{"Тихие часы", q, ""}, statusRow{"Отложено до утра", strconv.Itoa(len(s.Queued)), ""})

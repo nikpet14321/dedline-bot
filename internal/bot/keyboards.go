@@ -293,7 +293,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		if err != nil {
 			return
 		}
-		line, err := b.removeManual(ctx, n, cq.From, viewer(cq.Message.Chat, cq.From), cq.Message.Chat.ID != b.cfg.GroupChatID)
+		line, err := b.removeManual(ctx, n, cq.From, viewer(cq.Message.Chat, cq.From), cq.Message.Chat.ID != b.groupID())
 		if err != nil {
 			answer = cut(err.Error(), 190)
 			return

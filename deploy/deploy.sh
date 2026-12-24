@@ -24,7 +24,7 @@ fi
 echo "1/3 сборка…"
 bash deploy/build.sh >/dev/null
 
-echo "2/3 копирую на $HOST…"
+echo "2/3 копирую на ${HOST}..."
 files=(dist)
 if [ -n "$FIRST" ]; then
   echo "    первая установка: беру ещё .env и state.json (бот на Mac должен быть остановлен!)"

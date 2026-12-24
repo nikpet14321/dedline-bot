@@ -172,6 +172,14 @@ type State struct {
 	LastDeadlineCheck time.Time `json:"last_deadline_check"`
 	LastCoursesCheck  time.Time `json:"last_courses_check"`
 	LastScheduleCheck time.Time `json:"last_schedule_check"`
+	// Группа стала супергруппой: ID из .env и новый.
+	GroupFrom int64 `json:"group_from,omitempty"`
+	GroupTo   int64 `json:"group_to,omitempty"`
+	// Тема группы, в которую пишет бот (/topic). Номер действует только в этом чате.
+	TopicChat int64  `json:"topic_chat,omitempty"`
+	TopicID   int    `json:"topic_id,omitempty"`
+	TopicName string `json:"topic_name,omitempty"`
+
 	// Закреплённое в группе сообщение со списком дедлайнов.
 	PinnedChat int64  `json:"pinned_chat,omitempty"`
 	PinnedID   int    `json:"pinned_id,omitempty"`

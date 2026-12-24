@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -63,6 +64,9 @@ type Bot struct {
 	}
 	asking map[int64]asking // от кого бот ждёт вопрос, идею или ответ; только для цикла обновлений
 
+	from  topicRef     // из какой темы пришло сообщение, на которое отвечаем; только для цикла обновлений
+	moved atomic.Int64 // новый ID группы, если она стала супергруппой
+
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
@@ -111,6 +115,7 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 	if cfg.AIURL != "" {
 		b.ai = ai.New(cfg.AIURL, cfg.AIKey, cfg.AIModel)
 	}
+	b.loadMove()
 	return b, nil
 }
 
@@ -119,29 +124,28 @@ func (b *Bot) Run(ctx context.Context) {
 	if b.cfg.AdminID == 0 {
 		log.Printf("ВНИМАНИЕ: ADMIN_ID не задан — напиши боту /myid и впиши число в .env")
 	}
-	if b.cfg.GroupChatID == 0 {
+	if b.groupID() == 0 {
 		log.Printf("ВНИМАНИЕ: GROUP_CHAT_ID не задан — добавь бота в чат группы, напиши там /chatid и впиши число в .env")
 	}
 	b.setCommands()
 	b.started = b.now()
 	b.touchAlive(ctx) // если бот долго не работал — скажем об этом
 
+	b.findGroup()
 	b.recoverTickets(ctx)
 
 	go b.checksLoop(ctx)
 	b.startWebApp(ctx)
 
-	u := tgbotapi.NewUpdate(0)
-	u.Timeout = 60
-	updates := b.api.GetUpdatesChan(u)
+	updates := b.updates(ctx)
 	for {
 		select {
 		case <-ctx.Done():
-			b.api.StopReceivingUpdates()
 			return
 		case upd := <-updates:
 			switch {
 			case upd.Message != nil:
+				b.from = upd.topic
 				b.handleMessage(ctx, upd.Message)
 			case upd.CallbackQuery != nil:
 				b.handleCallback(ctx, upd.CallbackQuery)
@@ -270,7 +274,7 @@ func (b *Bot) sendKB(ctx context.Context, chatID int64, text string, kb *tgbotap
 			msg.ReplyMarkup = *kb
 		}
 		for attempt := 0; attempt < 3; attempt++ {
-			_, err := b.api.Send(msg)
+			_, err := b.sendMessage(msg)
 			if err == nil {
 				break
 			}
@@ -280,6 +284,9 @@ func (b *Bot) sendKB(ctx context.Context, chatID int64, text string, kb *tgbotap
 				continue
 			}
 			log.Printf("не удалось отправить сообщение в %d: %v", chatID, err)
+			if topicGone(err) { // чтобы ничего не потерялось
+				b.sendKB(ctx, b.cfg.AdminID, "⚠️ Не могу писать в тему группы: её закрыли или удалили. Напиши /topic в другой теме. Сообщение было такое:\n\n"+part, nil)
+			}
 			break
 		}
 	}
@@ -304,19 +311,20 @@ func (b *Bot) sendGroup(ctx context.Context, text string) {
 }
 
 func (b *Bot) sendGroupKB(ctx context.Context, text string, kb *tgbotapi.InlineKeyboardMarkup) {
-	if b.cfg.GroupChatID == 0 {
+	if b.groupID() == 0 {
 		b.sendAdminKB(ctx, "(GROUP_CHAT_ID не задан, это сообщение ушло бы в чат группы)\n\n"+text, kb)
 		return
 	}
 	b.addFeed(text, false)
-	b.sendKB(ctx, b.cfg.GroupChatID, text, kb)
+	b.sendKB(ctx, b.groupID(), text, kb)
 }
 
 func (b *Bot) reply(m *tgbotapi.Message, text string) {
 	b.replyKB(m, text, nil)
 }
 
-// replyKB отвечает на команду; в группе — ответом на сообщение с командой.
+// replyKB отвечает на команду; в группе — ответом на сообщение с командой. Если бот пишет только в одну тему,
+// на команды из остальных отвечает человеку в личку.
 func (b *Bot) replyKB(m *tgbotapi.Message, text string, kb *tgbotapi.InlineKeyboardMarkup) {
 	if kb == nil {
 		b.replyMarkup(m, text, nil)
@@ -327,19 +335,26 @@ func (b *Bot) replyKB(m *tgbotapi.Message, text string, kb *tgbotapi.InlineKeybo
 
 // replyMarkup — то же с любой разметкой: кнопок web_app в библиотеке ещё нет.
 func (b *Bot) replyMarkup(m *tgbotapi.Message, text string, markup any) {
+	chat, replyTo := m.Chat.ID, m.MessageID
+	if m.Chat.IsPrivate() {
+		replyTo = 0
+	} else if chat == b.groupID() && !b.seenByGroup(m) {
+		if m.From == nil || m.From.IsBot { // анонимному админу в личку не написать
+			return
+		}
+		chat, replyTo = m.From.ID, 0
+	}
 	parts := splitMessage(text, 4000)
 	for i, part := range parts {
-		msg := tgbotapi.NewMessage(m.Chat.ID, part)
+		msg := tgbotapi.NewMessage(chat, part)
 		msg.ParseMode = tgbotapi.ModeHTML
 		msg.DisableWebPagePreview = true
-		if !m.Chat.IsPrivate() {
-			msg.ReplyToMessageID = m.MessageID
-		}
+		msg.ReplyToMessageID = replyTo
 		if i == len(parts)-1 && markup != nil {
 			msg.ReplyMarkup = markup
 		}
-		if _, err := b.api.Send(msg); err != nil {
-			log.Printf("ответ в %d: %v", m.Chat.ID, err)
+		if _, err := b.sendMessage(msg); err != nil {
+			log.Printf("ответ в %d: %v", chat, err)
 			return
 		}
 	}
@@ -360,7 +375,11 @@ func (b *Bot) isAdminID(id int64) bool {
 }
 
 func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
-	if m.Chat.ID == b.cfg.GroupChatID && m.From != nil && (m.SenderChat == nil || m.SenderChat.ID == m.Chat.ID) {
+	if m.MigrateToChatID != 0 && m.Chat.ID == b.groupID() {
+		b.groupMoved(m.MigrateToChatID)
+		return
+	}
+	if m.Chat.ID == b.groupID() && m.From != nil && (m.SenderChat == nil || m.SenderChat.ID == m.Chat.ID) {
 		b.rememberMember(m.From.ID)
 	}
 	if m.Chat.IsPrivate() && b.handlePrivate(ctx, m) {
@@ -423,6 +442,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdCookie(ctx, m)
 	case "sso":
 		b.cmdSSO(ctx, m)
+	case "topic":
+		b.cmdTopic(ctx, m)
 	case "pin":
 		b.cmdPin(ctx, m)
 	case "status":
@@ -472,6 +493,7 @@ func (b *Bot) helpText(admin bool) string {
 /inbox — вопросы и идеи, которые ждут ответа
 /status — состояние бота
 /pin — заново закрепить список дедлайнов в группе
+/topic — напиши в теме группы, и я буду писать только в неё
 /check — проверить всё прямо сейчас`
 	}
 	return t
@@ -623,7 +645,10 @@ func (b *Bot) statusText() string {
 		fmt.Fprintf(&sb, "Курсов: %d, элементов: %d (проверка: %s)\n", len(s.Courses), acts, ago(s.LastCoursesCheck))
 		fmt.Fprintf(&sb, "Оценки: курсов %d (проверка: %s)\n", len(s.Grades), ago(s.LastGradesCheck))
 		fmt.Fprintf(&sb, "Расписание %s: пар %d (проверка: %s)\n", esc(s.ScheduleGroupName), len(s.Lessons), ago(s.LastScheduleCheck))
-		fmt.Fprintf(&sb, "Чат группы: %d\n", b.cfg.GroupChatID)
+		fmt.Fprintf(&sb, "Чат группы: %d\n", b.groupID())
+		if s.TopicID != 0 && s.TopicChat == b.groupID() {
+			fmt.Fprintf(&sb, "Тема: %s\n", topicRef{s.TopicID, s.TopicName}.label())
+		}
 		sb.WriteString(b.uptimeLines(s))
 		if bk := b.store.Backups(); len(bk) > 0 {
 			fmt.Fprintf(&sb, "Резервных копий: %d (последняя %s)\n", len(bk), backupDate(bk[len(bk)-1]))

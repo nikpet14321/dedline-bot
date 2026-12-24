@@ -45,7 +45,7 @@ func (b *Bot) quietNow() bool { return b.quietAt(b.now()) }
 
 // postGroup пишет в чат группы, а в тихие часы откладывает сообщение до утра.
 func (b *Bot) postGroup(ctx context.Context, text string, kb *tgbotapi.InlineKeyboardMarkup) {
-	if b.cfg.GroupChatID == 0 || !b.quietNow() {
+	if b.groupID() == 0 || !b.quietNow() {
 		b.sendGroupKB(ctx, text, kb)
 		return
 	}
@@ -131,7 +131,7 @@ func pinnedSig(text string, kb *tgbotapi.InlineKeyboardMarkup) string {
 // updatePinned держит закреплённое сообщение в группе в актуальном виде.
 // Правка сообщения никого не будит, поэтому тихие часы здесь не нужны.
 func (b *Bot) updatePinned(ctx context.Context) {
-	chat := b.cfg.GroupChatID
+	chat := b.groupID()
 	if chat == 0 || b.api == nil {
 		return
 	}
@@ -159,7 +159,9 @@ func (b *Bot) updatePinned(ctx context.Context) {
 			b.store.Update(func(s *storage.State) { s.PinnedSig = sig })
 			return
 		}
-		if !pinnedGone(err) {
+		if b.noticeMove(err) {
+			chat, id = b.groupID(), 0
+		} else if !pinnedGone(err) {
 			log.Printf("закреп: не удалось обновить: %v", err) // сеть и т.п. — попробуем в следующий раз
 			return
 		}
@@ -185,9 +187,12 @@ func (b *Bot) createPinned(ctx context.Context, chat int64, text string, kb *tgb
 	if kb != nil {
 		msg.ReplyMarkup = *kb
 	}
-	sent, err := b.api.Send(msg)
+	sent, err := b.sendMessage(msg)
 	if err != nil {
 		return fmt.Errorf("не удалось отправить список: %w", err)
+	}
+	if now := b.groupID(); now != chat { // группа переехала прямо сейчас
+		chat, oldID = now, 0
 	}
 	b.store.Update(func(s *storage.State) {
 		s.PinnedChat, s.PinnedID, s.PinnedSig = chat, sent.MessageID, pinnedSig(text, kb)
@@ -221,7 +226,7 @@ func (b *Bot) cmdPin(ctx context.Context, m *tgbotapi.Message) {
 
 // repin заново отправляет и закрепляет список. Возвращает ответ пользователю и получилось ли.
 func (b *Bot) repin(ctx context.Context) (string, bool) {
-	chat := b.cfg.GroupChatID
+	chat := b.groupID()
 	if chat == 0 {
 		return "Сначала впиши GROUP_CHAT_ID в .env (узнать: /chatid в чате группы).", false
 	}

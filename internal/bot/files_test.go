@@ -48,8 +48,14 @@ func newFilesTest(t *testing.T) *filesTest {
 		r.ParseMultipartForm(1 << 20)
 		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		f := r.Form
-		ft.calls = append(ft.calls, strings.Join([]string{method, f.Get("chat_id"), f.Get("document"), f.Get("text"), f.Get("caption"), f.Get("reply_markup"), f.Get("user_id")}, "|"))
+		call := strings.Join([]string{method, f.Get("chat_id"), f.Get("document"), f.Get("text"), f.Get("caption"), f.Get("reply_markup"), f.Get("user_id")}, "|")
+		if th := f.Get("message_thread_id"); th != "" {
+			call += "|тема " + th
+		}
+		ft.calls = append(ft.calls, call)
 		switch {
+		case ft.fail[method+" "+f.Get("chat_id")] != "":
+			fmt.Fprint(w, ft.fail[method+" "+f.Get("chat_id")])
 		case ft.fail[method] != "":
 			fmt.Fprint(w, ft.fail[method])
 		case method == "getMe":

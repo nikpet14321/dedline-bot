@@ -56,7 +56,7 @@ func (b *Bot) isMember(id int64) (bool, error) {
 	if b.isEditorID(id) {
 		return true, nil
 	}
-	if b.cfg.GroupChatID == 0 {
+	if b.groupID() == 0 {
 		return false, nil
 	}
 	now := b.now()
@@ -66,7 +66,7 @@ func (b *Bot) isMember(id int64) (bool, error) {
 	if known {
 		return true, nil
 	}
-	cm, err := b.api.GetChatMember(tgbotapi.GetChatMemberConfig{ChatConfigWithUser: tgbotapi.ChatConfigWithUser{ChatID: b.cfg.GroupChatID, UserID: id}})
+	cm, err := b.api.GetChatMember(tgbotapi.GetChatMemberConfig{ChatConfigWithUser: tgbotapi.ChatConfigWithUser{ChatID: b.groupID(), UserID: id}})
 	if err != nil {
 		var te *tgbotapi.Error
 		if errors.As(err, &te) && te.Code == http.StatusBadRequest {
@@ -434,7 +434,7 @@ func (b *Bot) savedScreen(id int) screen {
 	}
 	key := func(a string) string { return fmt.Sprintf("f:%s:%d", a, id) }
 	var tell []tgbotapi.InlineKeyboardButton
-	if b.cfg.GroupChatID != 0 && slices.ContainsFunc(set, func(f storage.HomeworkFile) bool { return !f.Announced }) {
+	if b.groupID() != 0 && slices.ContainsFunc(set, func(f storage.HomeworkFile) bool { return !f.Announced }) {
 		tell = row(btn("📣 Сообщить группе", key("a")))
 	}
 	where := "по команде /files"

@@ -234,7 +234,7 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 	}
 	b.replyKB(m, text, keyboard(share, row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
 	if shared {
-		if m.Chat.ID != b.cfg.GroupChatID { // в группе ответ на /add и так всем виден
+		if !b.seenByGroup(m) { // в группе ответ на /add и так всем виден
 			b.announceManual(ctx, &d)
 		}
 		b.updatePinned(ctx)
@@ -481,7 +481,7 @@ func (b *Bot) cmdEdit(ctx context.Context, m *tgbotapi.Message) {
 		return
 	}
 	course, name := splitCourse(rest)
-	d, err := b.editManual(ctx, n, when, course, name, m.From, who, m.Chat.ID != b.cfg.GroupChatID)
+	d, err := b.editManual(ctx, n, when, course, name, m.From, who, !b.seenByGroup(m))
 	if err != nil {
 		b.reply(m, "❌ "+esc(err.Error()))
 		return
@@ -531,7 +531,7 @@ func (b *Bot) cmdDel(ctx context.Context, m *tgbotapi.Message) {
 		b.replyScreen(m, b.manualScreen(who))
 		return
 	}
-	line, err := b.removeManual(ctx, n, m.From, who, m.Chat.ID != b.cfg.GroupChatID)
+	line, err := b.removeManual(ctx, n, m.From, who, !b.seenByGroup(m))
 	if err != nil {
 		b.reply(m, "❌ "+esc(err.Error()))
 		return

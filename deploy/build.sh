@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 mkdir -p dist
 for arch in amd64 386 arm64; do
-  echo "сборка linux/$arch…"
+  echo "сборка linux/${arch}..."
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
     go build -trimpath -ldflags "-s -w" -o "dist/dedline-bot-linux-$arch" .
 done
