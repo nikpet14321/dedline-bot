@@ -48,27 +48,28 @@ var (
 	errAskSecret = apiErr{http.StatusBadRequest, "В вопросе есть ссылка или длинный код, такое ИИ не отправляю. Напиши словами."}
 )
 
-// askAI отвечает на вопрос. note — что человеку стоит знать об ответе. Может идти долго.
-func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note string, err error) {
+// askAI отвечает на вопрос. note — что человеку стоит знать об ответе, left — сколько вопросов у него осталось:
+// вопрос мог потратиться, даже если ответа нет. Может идти долго.
+func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note string, left quota, err error) {
 	text = clean(text)
 	switch n := utf8.RuneCountInString(text); {
 	case n < 3:
-		return "", "", errAskShort
+		return "", "", left, errAskShort
 	case n > maxFreeText:
-		return "", "", apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов.", maxFreeText)}
+		return "", "", left, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов.", maxFreeText)}
 	case secretRe.MatchString(text):
-		return "", "", errAskSecret
+		return "", "", left, errAskSecret
 	case !b.aiOn():
-		return "", "", errAskNoAI
+		return "", "", left, errAskNoAI
 	}
 	limit := b.askLimit()
-	if err := b.countAI(user, "ask", limit, errAskLimit(limit)); err != nil {
-		return "", "", err
+	if left, err = b.countAI(user, askKind, limit, errAskLimit(limit)); err != nil {
+		return "", "", left, err
 	}
 	answer, err = b.ai.Answer(ctx, []ai.Message{{Role: "system", Content: b.askPrompt()}, {Role: "user", Content: text}})
 	if err != nil {
 		log.Printf("вопрос о расписании: %v", err)
-		return "", "", errAskNoAI
+		return "", "", left, errAskNoAI
 	}
 	note = "ИИ может ошибаться, важное проверь в расписании и дедлайнах."
 	if len(b.personalDeadlines(user)) > 0 {
@@ -79,7 +80,7 @@ func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note 
 	if stale || !b.hasSession() {
 		note += " Доступа к СДО сейчас нет, список дедлайнов мог устареть."
 	}
-	return cutRunes(strings.ReplaceAll(answer, "**", ""), maxAskAnswer), note, nil
+	return cutRunes(strings.ReplaceAll(answer, "**", ""), maxAskAnswer), note, left, nil
 }
 
 func (b *Bot) askPrompt() string {
@@ -221,12 +222,13 @@ func weekLabel(day, now time.Time) string {
 // ---------- личка и приложение ----------
 
 func (b *Bot) replyAsk(ctx context.Context, m *tgbotapi.Message, text string) {
-	answer, note, err := b.askAI(ctx, m.From.ID, text)
+	answer, note, left, err := b.askAI(ctx, m.From.ID, text)
+	defer b.warnLeft(ctx, m.From.ID, left) // после ответа
 	if err != nil {
-		b.reply(m, "❌ "+esc(err.Error()))
+		b.reply(m, "❌ "+esc(err.Error())+left.line())
 		return
 	}
-	b.replyKB(m, "🤖 "+esc(answer)+"\n\n<i>"+esc(note)+"</i>", keyboard(row(btn("📅 Неделя", "w:this"), btn("📋 Дедлайны", "dl"))))
+	b.replyKB(m, "🤖 "+esc(answer)+"\n\n<i>"+esc(note)+"</i>"+left.line(), keyboard(row(btn("📅 Неделя", "w:this"), btn("📋 Дедлайны", "dl"))))
 }
 
 func (b *Bot) apiAsk(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
@@ -236,9 +238,10 @@ func (b *Bot) apiAsk(ctx context.Context, r *http.Request, u webapp.User) (any, 
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	answer, note, err := b.askAI(ctx, u.ID, in.Text)
+	answer, note, left, err := b.askAI(ctx, u.ID, in.Text)
+	b.warnLeft(ctx, u.ID, left)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"answer": answer, "note": note}, nil
+	return map[string]any{"answer": answer, "note": note, "left": left.left}, nil
 }
