@@ -35,11 +35,7 @@ func (st *Store) Backup(day time.Time, keep int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tmp := name + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, name); err != nil {
+	if err := writeFile(name, data); err != nil {
 		return "", err
 	}
 	return name, st.pruneBackups(keep)

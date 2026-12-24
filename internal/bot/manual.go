@@ -342,7 +342,13 @@ func (b *Bot) manualList(who int64) []*storage.Deadline {
 	return list
 }
 
-func (b *Bot) manualScreen(who int64) screen {
+// seesNames — можно ли показать в ответе, кто добавил дедлайн: имена видят только участники группы.
+func (b *Bot) seesNames(m *tgbotapi.Message) bool {
+	return m.Chat.ID == b.groupID() || m.Chat.IsPrivate() && m.From != nil && b.memberProblem(m.From.ID) == ""
+}
+
+// manualScreen — свои дедлайны. who — чьи личные показать, names — писать ли, кто добавил общие.
+func (b *Bot) manualScreen(who int64, names bool) screen {
 	list := b.manualList(who)
 	if len(list) == 0 {
 		return screen{"✍️ Своих дедлайнов нет.\n\n" + addHelp, nil}
@@ -353,7 +359,7 @@ func (b *Bot) manualScreen(who int64) screen {
 	var rows [][]tgbotapi.InlineKeyboardButton
 	for _, d := range list {
 		fmt.Fprintf(&sb, "\n<b>№%d</b> %s", -d.ID, deadlineLine(d, loc, b.now()))
-		if d.AddedBy != "" {
+		if d.AddedBy != "" && names {
 			fmt.Fprintf(&sb, "\n   добавил(а): %s", esc(d.AddedBy))
 		}
 		sb.WriteString("\n")
@@ -533,7 +539,7 @@ func (b *Bot) cmdDel(ctx context.Context, m *tgbotapi.Message) {
 	arg := strings.TrimPrefix(strings.TrimSpace(m.CommandArguments()), "№")
 	n, err := strconv.Atoi(arg)
 	if err != nil || n <= 0 {
-		b.replyScreen(m, b.manualScreen(who))
+		b.replyScreen(m, b.manualScreen(who, b.seesNames(m)))
 		return
 	}
 	line, err := b.removeManual(ctx, n, m.From, who, !b.seenByGroup(m))

@@ -34,7 +34,7 @@ const (
 
 	maxTicketText  = 2000 // символов в одном сообщении
 	maxTicketMsgs  = 60   // сообщений в одном обращении
-	maxUserPerDay  = 20   // сообщений от одного человека в сутки
+	maxUserPerDay  = 20   // сообщений и просьб позвать владельца от одного человека в день
 	ticketKeep     = 500  // сколько обращений хранить; лишними считаются самые старые из законченных
 	askingTTL      = time.Hour
 	needHumanToken = "НУЖЕН_ВЛАДЕЛЕЦ"
@@ -127,9 +127,9 @@ func (b *Bot) mustMember(id int64) error {
 func (m said) check(fresh bool) (said, error) {
 	m.text = strings.TrimSpace(m.text)
 	switch n := len([]rune(m.text)); {
-	case n == 0 && m.photo == "":
+	case n == 0 && !m.hasPhoto():
 		return said{}, apiErr{http.StatusBadRequest, "Напиши текст или приложи скриншот."}
-	case fresh && n < 3 && m.photo == "":
+	case fresh && n < 3 && !m.hasPhoto():
 		return said{}, apiErr{http.StatusBadRequest, "Напиши чуть подробнее."}
 	case n > maxTicketText:
 		return said{}, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов, а у тебя %d.", maxTicketText, n)}
@@ -137,23 +137,29 @@ func (m said) check(fresh bool) (said, error) {
 	return m, nil
 }
 
-// tooMany — не слишком ли много человек написал за сутки. Вызывать под блокировкой состояния.
-func (b *Bot) tooMany(s *storage.State, user int64) bool {
-	n, since := 0, b.now().Add(-24*time.Hour)
-	for _, t := range s.Tickets {
-		if t.UserID != user {
-			continue
-		}
-		for _, m := range t.Msgs {
-			if m.From == fromUser && m.At.After(since) {
-				n++
+// takeTurn учитывает сообщение или просьбу позвать владельца. Счёт отдельный от самих обращений:
+// старые обращения бот стирает, а обойти лимит это помогать не должно.
+func (b *Bot) takeTurn(user int64) error {
+	day := b.now().Format(dateKey)
+	key := day + "|" + strconv.FormatInt(user, 10)
+	over := false
+	err := b.store.Update(func(s *storage.State) {
+		for k := range s.Contacts {
+			if !strings.HasPrefix(k, day) {
+				delete(s.Contacts, k)
 			}
 		}
+		if over = s.Contacts[key] >= maxUserPerDay; !over {
+			s.Contacts[key]++
+		}
+	})
+	if over {
+		return errTooManyMsgs
 	}
-	return n >= maxUserPerDay
+	return err
 }
 
-var errTooManyMsgs = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно до %d сообщений в сутки. Напиши завтра.", maxUserPerDay)}
+var errTooManyMsgs = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно до %d сообщений в день. Напиши завтра.", maxUserPerDay)}
 
 // ---------- действия ----------
 
@@ -169,11 +175,14 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 	if err := b.mustMember(by.ID); err != nil {
 		return nil, err
 	}
+	if err := b.takeTurn(by.ID); err != nil {
+		return nil, err
+	}
+	if err := b.uploadShot(&msg); err != nil {
+		return nil, err
+	}
 	var out *storage.Ticket
 	err = b.store.Update(func(s *storage.State) {
-		if b.tooMany(s, by.ID) {
-			return
-		}
 		s.TicketSeq++
 		t := &storage.Ticket{ID: s.TicketSeq, Num: s.NextTicketNum(kind), Kind: kind, UserID: by.ID, Updated: b.now(),
 			Msgs: []storage.TicketMsg{{From: fromUser, Text: msg.text, Photo: msg.photo, At: b.now()}}}
@@ -194,9 +203,6 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 	if err != nil {
 		return nil, err
 	}
-	if out == nil {
-		return nil, errTooManyMsgs
-	}
 	if out.Wait {
 		b.tellOwner(ctx, out, "")
 	}
@@ -204,7 +210,7 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 }
 
 func trimTickets(list []*storage.Ticket) []*storage.Ticket {
-	for i := 0; len(list) > ticketKeep && i < len(list); {
+	for i := 0; len(list) > ticketKeep && i < len(list)-1; { // последнее — только что созданное
 		if t := list[i]; !t.Wait && (t.Archived || t.Kind == kindSupport || t.Status == "done" || t.Status == "no") {
 			list = append(list[:i:i], list[i+1:]...)
 		} else {
@@ -223,7 +229,7 @@ func (b *Bot) userReply(ctx context.Context, user int64, id int, msg said) (*sto
 	if err := b.mustMember(user); err != nil {
 		return nil, err
 	}
-	t, err := b.changeTicket(id, func(s *storage.State, t *storage.Ticket) error {
+	can := func(t *storage.Ticket) error {
 		switch {
 		case !owns(t, user):
 			return errNoTicket
@@ -231,8 +237,25 @@ func (b *Bot) userReply(ctx context.Context, user int64, id int, msg said) (*sto
 			return apiErr{http.StatusConflict, "Подожди: я ещё отвечаю на прошлое сообщение."}
 		case len(t.Msgs) >= maxTicketMsgs:
 			return apiErr{http.StatusConflict, "Переписка слишком длинная. Начни новое обращение."}
-		case b.tooMany(s, user):
-			return errTooManyMsgs
+		}
+		return nil
+	}
+	now, err := b.ticket(id)
+	if err == nil {
+		err = can(now)
+	}
+	if err == nil {
+		err = b.takeTurn(user)
+	}
+	if err == nil {
+		err = b.uploadShot(&msg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	t, err := b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
+		if err := can(t); err != nil { // пока загружалась картинка, всё могло измениться
+			return err
 		}
 		if t.Kind == kindSupport {
 			t.Status = "" // закрытый вопрос открывается снова
@@ -247,6 +270,20 @@ func (b *Bot) userReply(ctx context.Context, user int64, id int, msg said) (*sto
 		b.tellOwner(ctx, t, "автор дописал")
 	}
 	return t, err
+}
+
+// askHuman — автор сам просит позвать владельца. Такие просьбы считаются вместе с сообщениями.
+func (b *Bot) askHuman(ctx context.Context, id int, user int64) (*storage.Ticket, error) {
+	t, err := b.ticket(id)
+	if err != nil || !owns(t, user) || t.Kind != kindSupport {
+		return nil, errNoTicket
+	}
+	if !t.Wait { // иначе владелец уже знает, и callHuman так и ответит
+		if err := b.takeTurn(user); err != nil {
+			return nil, err
+		}
+	}
+	return b.callHuman(ctx, id, func(t *storage.Ticket) bool { return owns(t, user) }, "автор просит позвать человека")
 }
 
 // callHuman передаёт вопрос владельцу. reason — почему, для него же.
@@ -269,16 +306,9 @@ func (b *Bot) callHuman(ctx context.Context, id int, allowed func(t *storage.Tic
 
 // answerTicket отвечает на вопрос через ИИ или передаёт его владельцу. Может идти долго.
 func (b *Bot) answerTicket(ctx context.Context, id int) (*storage.Ticket, error) {
-	var t *storage.Ticket
-	used := 0
-	b.store.View(func(s *storage.State) {
-		if x := findTicket(s, id); x != nil {
-			t = copyTicket(x)
-		}
-		used = b.aiUsed(s)
-	})
-	if t == nil {
-		return nil, errNoTicket
+	t, err := b.ticket(id)
+	if err != nil {
+		return nil, err
 	}
 	if !aiTurn(t) {
 		return t, nil
@@ -286,10 +316,9 @@ func (b *Bot) answerTicket(ctx context.Context, id int) (*storage.Ticket, error)
 	reason, text := "", ""
 	switch {
 	case !b.aiOn():
-	case used >= b.cfg.AIDailyLimit:
+	case b.countAI(t.UserID, "support", maxUserPerDay, errGroupLimit) != nil:
 		reason = "дневной лимит ответов ИИ закончился"
 	default:
-		var err error
 		if text, err = b.ai.Answer(ctx, b.aiMessages(t)); err != nil {
 			log.Printf("поддержка: %s: %v", strings.ToLower(ticketTitle(t)), err)
 			reason = "ИИ не ответил"
@@ -338,9 +367,19 @@ func (b *Bot) ownerReply(id int, msg said) (t *storage.Ticket, delivered bool, e
 	if msg, err = msg.check(false); err != nil {
 		return nil, false, err
 	}
+	if t, err = b.ticket(id); err != nil {
+		return nil, false, err
+	}
+	gone := apiErr{http.StatusConflict, "Автор удалил это обращение, ответить уже нельзя."}
+	if t.Deleted {
+		return nil, false, gone
+	}
+	if err = b.uploadShot(&msg); err != nil {
+		return nil, false, err
+	}
 	t, err = b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
 		if t.Deleted {
-			return apiErr{http.StatusConflict, "Автор удалил это обращение, ответить уже нельзя."}
+			return gone
 		}
 		if t.Kind == kindSupport {
 			t.Human, t.Status = true, ""
@@ -677,7 +716,7 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 	}
 	msg := said{text: m.Text}
 	if n := len(m.Photo); n > 0 {
-		msg = said{m.Caption, m.Photo[n-1].FileID}
+		msg = said{text: m.Caption, photo: m.Photo[n-1].FileID}
 	}
 	if a := b.albums[id]; a.album != "" && a.album == m.MediaGroupID { // остальные фото приходят отдельными сообщениями
 		b.submit(ctx, m, a, msg)
@@ -696,7 +735,7 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 	if !ok || m.Document != nil && b.isEditorID(id) { // файл с домашкой важнее незаконченного вопроса
 		return false
 	}
-	if msg == (said{}) {
+	if msg.text == "" && !msg.hasPhoto() {
 		b.reply(m, "Сюда можно прислать текст или скриншот. Скриншот отправь как фото, а не файлом.")
 		return true
 	}
@@ -898,7 +937,7 @@ func (b *Bot) ticketCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (s
 		b.sendKB(ctx, chat.ID, fmt.Sprintf("✍️ %s: напиши ответ одним сообщением.", ticketTitle(t)), keyboard(row(btn("Отмена", "t:x"))))
 		return screen{}, ""
 	case "h":
-		t, err := b.callHuman(ctx, id, func(t *storage.Ticket) bool { return owns(t, user) }, "автор просит позвать человека")
+		t, err := b.askHuman(ctx, id, user)
 		if err != nil {
 			return failed(err)
 		}

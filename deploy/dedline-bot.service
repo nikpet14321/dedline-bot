@@ -12,6 +12,10 @@ ExecStart=/opt/dedline-bot/dedline-bot -env /opt/dedline-bot/.env
 Restart=always
 RestartSec=10
 
+# Обычно боту хватает нескольких десятков мегабайт. Если что-то пойдёт не так, перезапустится он, а не весь сервер
+MemoryMax=400M
+Environment=GOMEMLIMIT=300MiB
+
 # Ограничения: бот может писать только в свою папку
 NoNewPrivileges=yes
 ProtectSystem=strict

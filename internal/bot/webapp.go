@@ -252,7 +252,8 @@ func (b *Bot) webHandler() http.Handler {
 	return mux
 }
 
-// guard проверяет подпись Telegram и права, вызывает fn и отдаёт JSON. limit — размер запроса, если обычного мало.
+// guard проверяет подпись Telegram, частоту запросов и права, вызывает fn и отдаёт JSON. limit — размер запроса,
+// если обычного мало; такие большие запросы бот принимает по очереди.
 func (b *Bot) guard(need access, fn apiFunc, limit ...int64) http.HandlerFunc {
 	size := int64(maxBody)
 	if len(limit) > 0 {
@@ -269,6 +270,10 @@ func (b *Bot) guard(need access, fn apiFunc, limit ...int64) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": msg})
 			return
 		}
+		if !b.webPace.allow(u.ID, webRate, time.Now()) {
+			writeJSON(w, errTooOften.code, map[string]string{"error": errTooOften.msg})
+			return
+		}
 		if need == forAdmin && !b.isAdminID(u.ID) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Это доступно только владельцу бота."})
 			return
@@ -278,6 +283,14 @@ func (b *Bot) guard(need access, fn apiFunc, limit ...int64) http.HandlerFunc {
 				writeJSON(w, map[string]int{notMember: http.StatusForbidden, memberUnknown: http.StatusBadGateway}[problem], map[string]string{"error": problem})
 				return
 			}
+		}
+		if size > maxBody && (r.ContentLength < 0 || r.ContentLength > maxBody) {
+			leave, err := b.heavy.enter(r.Context(), u.ID)
+			if err != nil {
+				writeJSON(w, errBusy.code, map[string]string{"error": errBusy.msg})
+				return
+			}
+			defer leave()
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, size)
 		ctx := r.Context()

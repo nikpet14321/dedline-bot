@@ -56,6 +56,9 @@ type Bot struct {
 
 	teachers teacherCache // расписания преподавателей для приложения
 
+	webPace, chatPace, filePace pace // см. limits.go
+	heavy                       heavyGate
+
 	members memberCache      // кто точно состоит в чате группы
 	naming  map[int64]naming // кто сейчас вписывает предмет для файла; только для цикла обновлений
 
@@ -86,7 +89,7 @@ type Bot struct {
 }
 
 func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
-	api, err := tgbotapi.NewBotAPI(cfg.TelegramToken)
+	api, err := newTelegram(cfg.TelegramToken)
 	if err != nil {
 		return nil, fmt.Errorf("Telegram: %w", err)
 	}
@@ -151,6 +154,9 @@ func (b *Bot) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case upd := <-updates:
+			if b.tooFast(upd.Update) {
+				continue
+			}
 			switch {
 			case upd.Message != nil:
 				b.from = upd.topic
@@ -266,6 +272,7 @@ func (b *Bot) send(ctx context.Context, chatID int64, text string) {
 }
 
 // sendKB отправляет сообщение с инлайн-кнопками (кнопки — под последней частью длинного текста).
+// Если Telegram просит подождать, ждёт в фоне: команды остальных людей из-за этого стоять не должны.
 func (b *Bot) sendKB(ctx context.Context, chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
 	if chatID == 0 {
 		return
@@ -275,28 +282,55 @@ func (b *Bot) sendKB(ctx context.Context, chatID int64, text string, kb *tgbotap
 		return
 	}
 	parts := splitMessage(text, 4000)
+	msgs := make([]tgbotapi.MessageConfig, len(parts))
 	for i, part := range parts {
-		msg := tgbotapi.NewMessage(chatID, part)
-		msg.ParseMode = tgbotapi.ModeHTML
-		msg.DisableWebPagePreview = true
-		if i == len(parts)-1 && kb != nil {
-			msg.ReplyMarkup = *kb
+		msgs[i] = tgbotapi.NewMessage(chatID, part)
+		msgs[i].ParseMode = tgbotapi.ModeHTML
+		msgs[i].DisableWebPagePreview = true
+	}
+	if kb != nil {
+		msgs[len(msgs)-1].ReplyMarkup = *kb
+	}
+	for i := range msgs {
+		if wait := b.sendOnce(ctx, msgs[i]); wait > 0 {
+			go b.sendLater(ctx, msgs[i:], wait)
+			return
 		}
-		for attempt := 0; attempt < 3; attempt++ {
-			_, err := b.sendMessage(msg)
-			if err == nil {
+	}
+}
+
+// sendOnce отправляет одно сообщение. wait — сколько Telegram просит подождать; 0 — отправлено или повторять незачем.
+func (b *Bot) sendOnce(ctx context.Context, msg tgbotapi.MessageConfig) (wait time.Duration) {
+	_, err := b.sendMessage(msg)
+	if err == nil {
+		return 0
+	}
+	var tgErr *tgbotapi.Error
+	if errors.As(err, &tgErr) && tgErr.RetryAfter > 0 {
+		return time.Duration(tgErr.RetryAfter) * time.Second
+	}
+	log.Printf("не удалось отправить сообщение в %d: %v", msg.ChatID, err)
+	if topicGone(err) { // чтобы ничего не потерялось
+		b.sendKB(ctx, b.cfg.AdminID, "⚠️ Не могу писать в тему группы: её закрыли или удалили. Напиши /topic в другой теме. Сообщение было такое:\n\n"+msg.Text, nil)
+	}
+	return 0
+}
+
+// sendLater досылает сообщения по порядку, выдерживая паузы, о которых просит Telegram. Каждое пробует ещё дважды.
+func (b *Bot) sendLater(ctx context.Context, msgs []tgbotapi.MessageConfig, wait time.Duration) {
+	for _, msg := range msgs {
+		for range 2 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if wait = b.sendOnce(ctx, msg); wait == 0 {
 				break
 			}
-			var tgErr *tgbotapi.Error
-			if errors.As(err, &tgErr) && tgErr.RetryAfter > 0 {
-				time.Sleep(time.Duration(tgErr.RetryAfter) * time.Second)
-				continue
-			}
-			log.Printf("не удалось отправить сообщение в %d: %v", chatID, err)
-			if topicGone(err) { // чтобы ничего не потерялось
-				b.sendKB(ctx, b.cfg.AdminID, "⚠️ Не могу писать в тему группы: её закрыли или удалили. Напиши /topic в другой теме. Сообщение было такое:\n\n"+part, nil)
-			}
-			break
+		}
+		if wait > 0 {
+			log.Printf("не удалось отправить сообщение в %d: Telegram просит подождать ещё %s", msg.ChatID, wait)
 		}
 	}
 }
@@ -417,7 +451,7 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 	case "add":
 		b.cmdAdd(ctx, m)
 	case "manual", "mine":
-		b.replyScreen(m, b.manualScreen(viewer(m.Chat, m.From)))
+		b.replyScreen(m, b.manualScreen(viewer(m.Chat, m.From), b.seesNames(m)))
 	case "edit":
 		b.cmdEdit(ctx, m)
 	case "del":

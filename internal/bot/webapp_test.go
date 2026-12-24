@@ -135,6 +135,7 @@ func TestWebDeadlines(t *testing.T) {
 		t.Fatalf("объявление в группе: %+v", msgs)
 	}
 
+	b.rememberMember(999)
 	_, st := c.do(999, "GET", "/api/state", "")
 	if ds := st["deadlines"].([]any); len(ds) != 2 || ds[0].(map[string]any)["n"] != nil {
 		t.Fatalf("дедлайны: %v", ds)

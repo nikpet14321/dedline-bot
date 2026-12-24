@@ -150,7 +150,8 @@ func (b *Bot) checkGuess(g guess) (guess, error) {
 }
 
 // countAI учитывает обращение к ИИ или говорит, какой лимит закончился: свой у человека или общий на группу.
-// У дедлайнов (kind "") и вопросов (kind "ask") счёт отдельный.
+// Считаем до обращения: неудачное тоже может стоить денег, а одновременные иначе обогнали бы лимит.
+// У дедлайнов (kind ""), вопросов (kind "ask") и поддержки (kind "support") счёт отдельный.
 func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error) {
 	day := b.now().Format(dateKey)
 	key := day + "|" + strconv.FormatInt(user, 10)
@@ -175,16 +176,9 @@ func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error
 	return err
 }
 
-// aiUsed — сколько раз ИИ отвечал за сутки: в поддержке, на вопросы о расписании и при разборе дедлайнов. Вызывать под блокировкой состояния.
+// aiUsed — сколько раз сегодня обращались к ИИ: в поддержке, с вопросами о расписании и для разбора дедлайнов. Вызывать под блокировкой состояния.
 func (b *Bot) aiUsed(s *storage.State) (n int) {
-	since, day := b.now().Add(-24*time.Hour), b.now().Format(dateKey)
-	for _, t := range s.Tickets {
-		for _, m := range t.Msgs {
-			if m.From == fromAI && m.At.After(since) {
-				n++
-			}
-		}
-	}
+	day := b.now().Format(dateKey)
 	for k, v := range s.AIParsed {
 		if strings.HasPrefix(k, day) {
 			n += v
