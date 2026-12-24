@@ -1,0 +1,43 @@
+# Правила поиска секретов для .github/workflows/check.yml: стандартные правила gitleaks и свои для бота.
+# Если проверка ругается на выдуманное значение в тесте, допиши в конец этой строки комментарий gitleaks:allow
+[extend]
+useDefault = true
+
+[[rules]]
+id = "bot-telegram-token"
+description = "Токен Telegram-бота"
+regex = '''\b([0-9]{8,10}:[A-Za-z0-9_-]{35})(?:[^A-Za-z0-9_-]|$)'''
+
+[[rules]]
+id = "bot-moodle-cookie"
+description = "Cookie MoodleSession"
+regex = '''(?i)moodle_?session["'`]?\s*[:=]\s*["'`]?([a-z0-9]{20,})'''
+keywords = ["moodle"]
+
+[[rules]]
+id = "bot-sso-cookie"
+description = "Сессия SSO из state.json"
+regex = '''(?i)sso_identity["'`]?\s*[:=]\s*["'`]?([a-z0-9._%-]{20,})'''
+keywords = ["sso_identity"]
+
+[[rules]]
+id = "bot-env-value"
+description = "Заполненная настройка из .env"
+regex = '''\b(?:TELEGRAM_TOKEN|GROUP_CHAT_ID|ADMIN_ID|EDITORS|MOODLE_SESSION|AI_KEY|DEPLOY_HOST)=["']?([A-Za-z0-9@:._%-]{6,})'''
+
+[[rules]]
+id = "bot-chat-id"
+description = "ID чата Telegram"
+regex = '''(?:^|[^\w-])(-100[0-9]{10})\b'''
+[[rules.allowlists]]
+description = "Выдуманный ID из тестов"
+regexTarget = "secret"
+regexes = ['''^-1001234567890$''']
+
+[[allowlists]]
+description = "Публичные ID пар из расписания МИРЭА"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/schedule/schedule_test\.go$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$''']

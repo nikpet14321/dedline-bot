@@ -1,0 +1,54 @@
+# Автопроверка: на каждый пуш в любую ветку GitHub гоняет тесты и ищет случайно попавшие секреты.
+name: Проверка
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Тесты
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  secrets:
+    name: Поиск секретов
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # вся история: секрет, удалённый следующим коммитом, всё равно виден всем
+          persist-credentials: false
+      - name: Нет ли .env, state.json и backups/
+        run: |
+          found="$(git -c core.quotePath=false log -m --name-only --format= HEAD | sort -u |
+            grep -E '(^|/)(\.env(\..+)?|state\.json(\.tmp)?|state-[0-9-]+\.json|backups/.*)$' |
+            grep -vE '(^|/)\.env\.example$' || true)"
+          if [ -n "$found" ]; then
+            echo "::error::В истории есть файлы, которым нельзя быть в публичном репозитории"
+            echo "$found"
+            exit 1
+          fi
+      - name: Установить gitleaks
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Нет ли токенов, cookie и ID
+        # --redact обязателен: журнал проверки публичный, сам секрет в нём показывать нельзя
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --log-opts=HEAD .'
