@@ -24,6 +24,24 @@ type Deadline struct {
 
 	AddedBy string `json:"added_by,omitempty"` // общий дедлайн не из СДО (Kind "manual"): кто добавил
 	OwnerID int64  `json:"owner_id,omitempty"` // личный дедлайн (Kind "personal"): Telegram ID того, кто его видит
+
+	// Как сдавать: campus, home, both или пусто, если неизвестно. В файл не пишем: бот выводит это из Rules (см. Derive).
+	Place     string `json:"-"`
+	PlaceNote string `json:"-"`
+}
+
+// Rule — как преподаватель принимает работы: лично в вузе или из дома.
+type Rule struct {
+	ID      int       `json:"id"`
+	Subject string    `json:"subject"`
+	Work    string    `json:"work,omitempty"` // practice, control, lab, test, self; пусто — весь предмет, кроме онлайн-тестов
+	Item    string    `json:"item,omitempty"` // только одно задание
+	Place   string    `json:"place"`          // campus — лично, home — из дома, both — загрузить в СДО и защитить лично
+	Note    string    `json:"note,omitempty"` // уточнение: «только на консультации»
+	By      string    `json:"by,omitempty"`
+	At      time.Time `json:"at"`
+	Batch   int       `json:"batch,omitempty"` // сохранённое одной кнопкой и отменяется вместе
+	Old     *Rule     `json:"old,omitempty"`   // что было до последнего изменения
 }
 
 // Activity — элемент курса (файл, задание, тест, форум...).
@@ -159,7 +177,7 @@ type TicketMsg struct {
 type Settings struct {
 	Editors *[]Editor       `json:"editors,omitempty"`
 	Quiet   *[2]int         `json:"quiet,omitempty"` // минуты от полуночи: с какого и до какого; одинаковые — выключены
-	Muted   map[string]bool `json:"muted,omitempty"` // какие сообщения не слать в группу и владельцу
+	Muted   map[string]bool `json:"muted,omitempty"` // вид сообщений → не слать; здесь только то, что отличается от обычного
 
 	// За сколько напоминать в группе. Здесь только то, что отличается от обычного: отметка → включена.
 	Marks       map[string]bool `json:"marks,omitempty"`        // дедлайны: "7d", "3h"…
@@ -174,6 +192,8 @@ type Settings struct {
 	AskLimit   int  `json:"ask_limit,omitempty"`   // вопросов ИИ на человека в день
 	ParseLimit int  `json:"parse_limit,omitempty"` // дедлайнов обычным текстом на человека в день
 	AILimit    int  `json:"ai_limit,omitempty"`    // обращений к ИИ на всю группу в день
+	// Столько обращений каждого вида в день у владельца, старосты и зама, если у остальных меньше.
+	EditorLimit int `json:"editor_limit,omitempty"`
 }
 
 // Notify — кому и о каких общих дедлайнах напоминать в личку.
@@ -186,10 +206,11 @@ type Notify struct {
 	Sent map[string]int `json:"sent,omitempty"`
 }
 
-// Editor — староста или зам.
+// Editor — староста или зам. Права у всех одинаковые, роль говорит, кто есть кто и кому слать опрос.
 type Editor struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name,omitempty"`
+	Role string `json:"role,omitempty"` // head, deputy или deputy2; пусто — не выбрали
 }
 
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
@@ -274,6 +295,13 @@ type State struct {
 	Semesters   []Semester `json:"semesters,omitempty"`
 	SemesterSeq int        `json:"semester_seq,omitempty"`
 
+	// Как сдавать работы, номер последнего правила (он же — последней пачки) и семестр, в котором уже отправили опрос.
+	Rules     []Rule `json:"rules,omitempty"`
+	RuleSeq   int    `json:"rule_seq,omitempty"`
+	SurveyFor string `json:"survey_for,omitempty"`
+	// О какой последней паре перед сроком уже напомнили: "<ID дедлайна>|<срок>|<подгруппа>" → день пары, "-" — пар не осталось.
+	ClassSent map[string]string `json:"class_sent,omitempty"`
+
 	// Поддержка и предложка, от старых к новым, последний ID и последние номера вопросов и идей.
 	Tickets    []*Ticket      `json:"tickets,omitempty"`
 	TicketSeq  int            `json:"ticket_seq,omitempty"`
@@ -283,7 +311,7 @@ type State struct {
 	// О каких зачётах и экзаменах уже напомнили: "20261225|экзамен|Физика" → за сколько дней.
 	ExamSent map[string]int `json:"exam_sent,omitempty"`
 	// Сколько раз человек обращался к ИИ за день: "20261224|<ID>" — дедлайны обычным текстом, "20261224|<ID>|ask" — вопросы
-	// о расписании, "20261224|<ID>|support" — поддержка.
+	// о расписании, "20261224|<ID>|rule" — фразы о том, как сдавать, "20261224|<ID>|support" — поддержка.
 	AIParsed map[string]int `json:"ai_parsed,omitempty"`
 	// Сколько раз человек писал в поддержку и предложку или звал владельца: "20261224|<ID>" → раз.
 	Contacts map[string]int `json:"contacts,omitempty"`
@@ -310,6 +338,16 @@ type Store struct {
 	path  string
 	s     *State
 	saved []byte // что сейчас лежит в файле
+
+	derive func(s *State)
+}
+
+// Derive задаёт, как вычислять поля, которых нет в файле. fn вызывается сейчас и после каждого изменения состояния.
+func (st *Store) Derive(fn func(s *State)) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.derive = fn
+	fn(st.s)
 }
 
 func Open(path string) (*Store, error) {
@@ -378,6 +416,9 @@ func (s *State) init() {
 	if s.Contacts == nil {
 		s.Contacts = map[string]int{}
 	}
+	if s.ClassSent == nil {
+		s.ClassSent = map[string]string{}
+	}
 	if s.TicketNums == nil {
 		s.TicketNums = map[string]int{}
 	}
@@ -435,6 +476,9 @@ func (st *Store) Update(fn func(s *State)) error {
 	defer st.mu.Unlock()
 	fn(st.s)
 	st.s.init()
+	if st.derive != nil {
+		st.derive(st.s)
+	}
 	return st.save()
 }
 

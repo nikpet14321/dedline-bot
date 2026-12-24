@@ -26,6 +26,7 @@ import (
 //	t:…         — поддержка и предложка (см. support.go)
 //	f:…         — файлы с домашкой, см. files.go
 //	n:…         — личные уведомления, см. notify.go
+//	r:…         — как сдавать: лично или из дома, см. rules.go и survey.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
 
@@ -310,7 +311,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 			return
 		}
 		answer = "👥 Теперь его видит вся группа"
-		sc = screen{fmt.Sprintf("👥 <b>Общий дедлайн №%d</b>\n\n%s\n\nНапомню всей группе вместе с остальными.", n, deadlineLine(&d, loc, b.now())),
+		sc = screen{fmt.Sprintf("👥 <b>Общий дедлайн №%d</b>\n\n%s\n\n%s", n, deadlineLine(&d, loc, b.now()), sharedNote(&d)),
 			keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl")))}
 	case strings.HasPrefix(data, "f:"):
 		if sc, answer = b.fileCallback(ctx, cq); sc.text == "" {
@@ -322,6 +323,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		return
 	case strings.HasPrefix(data, "n:"):
 		if sc, answer = b.notifyCallback(cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
+	case strings.HasPrefix(data, "r:"):
+		if sc, answer = b.rulesCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)
 			return
 		}

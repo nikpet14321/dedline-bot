@@ -429,3 +429,16 @@ body.sync::after {
 @media (max-width: 350px) { .head h1 { font-size: 25px; } #tabs button { font-size: 9.5px; } .now .big { font-size: 36px; } .strip b { font-size: 16px; } }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } }
 :root[data-still] :is(*, ::before, ::after), :root[data-still] #view.enter > * { animation: none !important; transition: none !important; }
+/* как сдавать */
+.place { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 11px; font-size: 13px; line-height: 1.4; font-weight: 650; color: var(--ink); background: var(--soft); }
+.place.p-campus { background: color-mix(in srgb, var(--warm) 26%, transparent); }
+.place.p-both { background: linear-gradient(90deg, var(--soft) 45%, color-mix(in srgb, var(--warm) 30%, transparent) 70%); }
+.how { display: grid; gap: 6px; margin: 14px 4px; font-size: 15px; }
+.how .place { margin-top: 0; }
+.how .late { color: var(--hot); }
+.how .link { justify-self: start; min-height: 40px; }
+.choices { display: grid; gap: 8px; margin-bottom: 12px; }
+.choices button { min-height: 48px; padding: 11px 16px; border-radius: var(--ri); background: var(--soft); }
+.choices [aria-pressed="true"] { background: var(--act); color: var(--on-act); font-weight: 650; }
+.field.gap { margin-top: 14px; }
+.said .field textarea { background: var(--card); min-height: 84px; }

@@ -62,7 +62,7 @@ func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note 
 	case !b.aiOn():
 		return "", "", left, errAskNoAI
 	}
-	limit := b.askLimit()
+	limit := b.askLimitOf(user)
 	if left, err = b.countAI(user, askKind, limit, errAskLimit(limit)); err != nil {
 		return "", "", left, err
 	}
@@ -186,6 +186,12 @@ func (b *Bot) askData() string {
 		kind := kindText(d.Kind)
 		if d.Kind == manualKind {
 			kind = "добавил староста"
+		}
+		if p := placeOf(d.Place); p.id != "" {
+			kind += ", " + p.title
+			if d.PlaceNote != "" {
+				kind += ": " + d.PlaceNote
+			}
 		}
 		fmt.Fprintf(&sb, "- %s, до %s: %s — %s (%s)\n", date(t), t.Format("15:04"), clean(d.Course), clean(d.Name), kind)
 	}

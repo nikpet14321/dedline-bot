@@ -16,6 +16,7 @@ const (
 	parseKind   = "" // дедлайн обычным текстом
 	askKind     = "ask"
 	supportKind = "support"
+	ruleKind    = "rule" // фраза о том, как сдавать
 )
 
 const warnLeftAt = 5
@@ -53,8 +54,11 @@ func (q quota) line() string {
 		return ""
 	}
 	what := "вопросов к ИИ"
-	if q.kind == parseKind {
+	switch q.kind {
+	case parseKind:
 		what = "дедлайнов обычным текстом"
+	case ruleKind:
+		what = "фраз о сдаче"
 	}
 	return fmt.Sprintf("\n\n<i>Сегодня осталось %s: %d из %d.</i>", what, q.left, q.limit)
 }
@@ -65,8 +69,11 @@ func (b *Bot) warnLeft(ctx context.Context, user int64, q quota) {
 		return
 	}
 	text := fmt.Sprintf("⏳ На сегодня осталось <b>%d</b> вопросов к ИИ. Завтра снова будет %d.", q.left, q.limit)
-	if q.kind == parseKind {
+	switch q.kind {
+	case parseKind:
 		text = fmt.Sprintf("⏳ Сегодня обычным текстом можно добавить ещё <b>%d</b> дедлайнов. Завтра снова будет %d, а команда /add этот лимит не тратит.", q.left, q.limit)
+	case ruleKind:
+		text = fmt.Sprintf("⏳ Сегодня ИИ разберёт ещё <b>%d</b> фраз о сдаче. Завтра снова будет %d, а кнопки в опросе этот лимит не тратят.", q.left, q.limit)
 	}
 	b.send(ctx, user, text)
 }

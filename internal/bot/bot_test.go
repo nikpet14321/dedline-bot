@@ -125,6 +125,7 @@ func newTestBot(t *testing.T, f *fakeSDO) (*Bot, *[]sent) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store.Derive(derivePlaces)
 	client, _ := sdo.New(srv.URL)
 	client.SetSession("s")
 	client.SetSSOURL(srv.URL + "/realms/mirea")

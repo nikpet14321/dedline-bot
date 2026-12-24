@@ -29,6 +29,7 @@ const (
 	muteExams    = "exams"
 	muteSchedule = "schedule"
 	muteManual   = "manual"
+	muteClass    = "class"
 
 	tellGrades   = "my_grades"
 	tellCourses  = "my_courses"
@@ -53,6 +54,7 @@ var groupKinds = []msgKind{
 	{muteMoved, "Переносы сроков", "Когда преподаватель сдвинул срок в СДО"},
 	{muteManual, "Дедлайны от старосты", "Когда общий дедлайн добавили, изменили или удалили"},
 	{muteRemind, "Напоминания о дедлайнах", ""},
+	{muteClass, "Последняя пара перед сроком", "Накануне, если работу сдают лично. Сначала выключено"},
 	{muteExams, "Зачёты и экзамены", ""},
 	{muteSchedule, "Изменения расписания", ""},
 }
@@ -74,6 +76,7 @@ var (
 	examHours    = []int{7, 8, 9, 10, 12, 15, 18}
 	scheduleSpan = []int{1, 2, 3, 7}
 	userLimits   = []int{3, 5, 10, 20, 50}
+	editorLimits = []int{10, 20, 30, 50, 100}
 	groupLimits  = []int{50, 100, 200, 500}
 )
 
@@ -88,6 +91,46 @@ func (b *Bot) prefs() storage.Settings {
 		return *p
 	}
 	return storage.Settings{}
+}
+
+const roleHead = "head"
+
+// roles — роли тех, у кого есть права старосты. Староста один, замов может быть несколько.
+var roles = []struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}{{roleHead, "Староста"}, {"deputy", "Зам. Старосты"}, {"deputy2", "Зам. Зам. Старосты"}}
+
+// roleOrder — место роли в списке; не выбранная — последняя.
+func roleOrder(id string) int {
+	for i, r := range roles {
+		if r.ID == id {
+			return i
+		}
+	}
+	return len(roles)
+}
+
+// withRole ставит человеку роль. Прежний староста остаётся в списке без роли.
+func withRole(list []storage.Editor, id int64, role string) []storage.Editor {
+	list = slices.Clone(list)
+	for i := range list {
+		if list[i].ID == id {
+			list[i].Role = role
+		} else if role == roleHead && list[i].Role == roleHead {
+			list[i].Role = ""
+		}
+	}
+	return list
+}
+
+// head — староста. false — эту роль ещё никому не дали.
+func (b *Bot) head() (storage.Editor, bool) {
+	list := b.editors()
+	if i := slices.IndexFunc(list, func(e storage.Editor) bool { return e.Role == roleHead }); i >= 0 {
+		return list[i], true
+	}
+	return storage.Editor{}, false
 }
 
 // editors — староста и зам: из приложения, а если там не меняли, то из .env.
@@ -109,13 +152,22 @@ func (b *Bot) quietHours() (from, to int) {
 	return b.cfg.QuietFrom, b.cfg.QuietTo
 }
 
-// muted — владелец выключил такие сообщения в группу.
-func (b *Bot) muted(kind string) bool { return b.prefs().Muted[kind] }
+// offByDefault — виды сообщений, которые сначала выключены.
+var offByDefault = map[string]bool{muteClass: true}
 
+// muted — владелец выключил такие сообщения в группу.
+func (b *Bot) muted(kind string) bool {
+	if off, ok := b.prefs().Muted[kind]; ok {
+		return off
+	}
+	return offByDefault[kind]
+}
+
+// mutedKinds — что владелец выключил сам. Выключенное с самого начала сюда не входит.
 func (b *Bot) mutedKinds() []string {
 	list := []string{}
 	for _, k := range groupKinds {
-		if b.muted(k.id) {
+		if b.muted(k.id) && !offByDefault[k.id] {
 			list = append(list, k.id)
 		}
 	}
@@ -200,7 +252,19 @@ func (b *Bot) examHour() int     { return orDefault(b.prefs().ExamHour, examRemi
 func (b *Bot) scheduleDays() int { return orDefault(b.prefs().ScheduleDays, defScheduleDays) }
 func (b *Bot) askLimit() int     { return orDefault(b.prefs().AskLimit, maxAskedPerDay) }
 func (b *Bot) parseLimit() int   { return orDefault(b.prefs().ParseLimit, maxParsedPerDay) }
+func (b *Bot) editorLimit() int  { return orDefault(b.prefs().EditorLimit, maxEditorPerDay) }
 func (b *Bot) aiLimit() int      { return orDefault(b.prefs().AILimit, b.cfg.AIDailyLimit) }
+
+// askLimitOf и parseLimitOf — лимиты одного человека: у владельца, старосты и зама они выше.
+func (b *Bot) askLimitOf(id int64) int   { return b.raised(id, b.askLimit()) }
+func (b *Bot) parseLimitOf(id int64) int { return b.raised(id, b.parseLimit()) }
+
+func (b *Bot) raised(id int64, limit int) int {
+	if b.isEditorID(id) {
+		return max(limit, b.editorLimit())
+	}
+	return limit
+}
 
 // spanText — на какие дни бот пишет группе об изменениях расписания.
 func spanText(days int) string {
@@ -265,6 +329,7 @@ func (b *Bot) saveSettings(fn func(s *storage.Settings)) error {
 type personDTO struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
+	Role string `json:"role,omitempty"`
 }
 
 func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, error) {
@@ -289,6 +354,7 @@ func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, err
 		aiInfo = map[string]any{"on": b.aiOn(), "limits": []map[string]any{
 			{"key": "ask", "title": "Вопросов на человека в день", "choice": newChoice(b.askLimit(), userLimits)},
 			{"key": "parse", "title": "Дедлайнов обычным текстом на человека в день", "choice": newChoice(b.parseLimit(), userLimits)},
+			{"key": "editor", "title": "Тебе, старосте и заму: каждого вида запросов в день", "choice": newChoice(b.editorLimit(), editorLimits)},
 			{"key": "group", "title": "Всего обращений на группу в день", "choice": newChoice(b.aiLimit(), groupLimits)},
 		}}
 	}
@@ -297,10 +363,11 @@ func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, err
 		if e.Name == "" { // из .env известен только номер
 			e.Name, _ = b.memberName(e.ID)
 		}
-		people = append(people, personDTO{e.ID, e.Name})
+		people = append(people, personDTO{e.ID, e.Name, e.Role})
 	}
+	slices.SortStableFunc(people, func(x, y personDTO) int { return roleOrder(x.Role) - roleOrder(y.Role) })
 	return map[string]any{
-		"editors": people, "suggest": b.suggestEditors(),
+		"editors": people, "roles": roles, "suggest": b.suggestEditors(),
 		"quietOn": from != to, "from": clockText(from), "to": clockText(to),
 		"kinds": list(groupKinds), "owner": list(ownerKinds),
 		"marks": marks, "examMarks": examList, "night": !p.NightSilent,
@@ -365,7 +432,7 @@ func (b *Bot) suggestEditors() []personDTO {
 	}
 	for _, a := range admins {
 		if a.User != nil && !a.User.IsBot && !b.isEditorID(a.User.ID) {
-			list = append(list, personDTO{a.User.ID, userName(a.User)})
+			list = append(list, personDTO{ID: a.User.ID, Name: userName(a.User)})
 		}
 	}
 	return list
@@ -386,6 +453,8 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		Kinds map[string]bool `json:"kinds"` // вид сообщений → включён, и в группу, и владельцу
 		Add   string          `json:"add"`   // Telegram ID нового старосты или зама
 		Drop  int64           `json:"drop"`
+		Who   int64           `json:"who"`   // кому из них сменить роль
+		Role  string          `json:"role"`  // роль для add и who, см. roles
 		Reset bool            `json:"reset"` // вернуть всё как было вначале
 
 		Mark     string `json:"mark"`     // отметка дедлайнов: "7d"
@@ -396,13 +465,16 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		ExamHour     *int   `json:"examHour"`
 		ScheduleDays *int   `json:"scheduleDays"`
 		AI           *bool  `json:"ai"`
-		Limit        string `json:"limit"` // ask, parse или group
+		Limit        string `json:"limit"` // ask, parse, editor или group
 		Value        int    `json:"value"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
 	bad := func(msg string) (any, error) { return nil, apiErr{http.StatusBadRequest, msg} }
+	if in.Role != "" && roleOrder(in.Role) == len(roles) {
+		return bad("Такой роли нет.")
+	}
 	b.settingsMu.Lock()
 	defer b.settingsMu.Unlock()
 	var change func(s *storage.Settings)
@@ -422,7 +494,7 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		change = func(s *storage.Settings) {
 			for _, k := range slices.Concat(groupKinds, ownerKinds) {
 				if on, given := in.Kinds[k.id]; given {
-					s.Muted = setOverride(s.Muted, k.id, !on, false)
+					s.Muted = setOverride(s.Muted, k.id, !on, offByDefault[k.id])
 				}
 			}
 		}
@@ -471,6 +543,8 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 			change = func(s *storage.Settings) { s.AskLimit = override(in.Value, maxAskedPerDay) }
 		case "parse":
 			change = func(s *storage.Settings) { s.ParseLimit = override(in.Value, maxParsedPerDay) }
+		case "editor":
+			change = func(s *storage.Settings) { s.EditorLimit = override(in.Value, maxEditorPerDay) }
 		case "group":
 			change = func(s *storage.Settings) { s.AILimit = override(in.Value, b.cfg.AIDailyLimit) }
 		default:
@@ -492,7 +566,17 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		if !ok {
 			return bad("В чате группы нет человека с таким ID.")
 		}
-		list = append(list, storage.Editor{ID: id, Name: name})
+		list = withRole(append(list, storage.Editor{ID: id, Name: name}), id, in.Role)
+		change = func(s *storage.Settings) { s.Editors = &list }
+	case in.Who != 0:
+		list := b.editors()
+		switch {
+		case in.Role == "":
+			return bad("Выбери роль.")
+		case !slices.ContainsFunc(list, func(e storage.Editor) bool { return e.ID == in.Who }):
+			return bad("У этого человека уже нет прав. Открой настройки заново.")
+		}
+		list = withRole(list, in.Who, in.Role)
 		change = func(s *storage.Settings) { s.Editors = &list }
 	case in.Drop != 0:
 		list := slices.DeleteFunc(slices.Clone(b.editors()), func(e storage.Editor) bool { return e.ID == in.Drop })

@@ -128,6 +128,7 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 	}
 	b.loadMove()
 	b.loadSettings()
+	store.Derive(derivePlaces)
 	return b, nil
 }
 
@@ -181,6 +182,7 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
 		tgbotapi.BotCommand{Command: "notify", Description: "Напоминания о дедлайнах в личку"},
 		tgbotapi.BotCommand{Command: "files", Description: "Домашка и материалы к экзаменам"},
+		tgbotapi.BotCommand{Command: "rules", Description: "Что сдавать лично, а что из дома"},
 		tgbotapi.BotCommand{Command: "support", Description: "Задать вопрос о боте"},
 		tgbotapi.BotCommand{Command: "idea", Description: "Предложить идею для бота"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
@@ -470,6 +472,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdNotify(m)
 	case "files", "hw":
 		b.cmdFiles(m)
+	case "rules":
+		b.cmdRules(m)
 	case "support", "ask":
 		b.cmdAsk(ctx, m, kindSupport)
 	case "idea", "ideas":
@@ -535,6 +539,7 @@ func (b *Bot) helpText(admin bool) string {
 /manual — свои дедлайны
 /notify — напоминания о дедлайнах группы тебе в личку: выбери предметы и за сколько
 /files — домашка и материалы к экзаменам
+/rules — что сдавать лично, а что из дома
 /support — задать вопрос о боте
 /idea — предложить идею, можно анонимно
 /chatid — ID этого чата
@@ -607,7 +612,10 @@ func (b *Bot) applyCookie(ctx context.Context, value string) (problem string) {
 }
 
 // deadlinesText — общие дедлайны и личные того, кто смотрит (0 — только общие).
-func (b *Bot) deadlinesText(who int64) string {
+func (b *Bot) deadlinesText(who int64) string { return b.deadlinesList(who, nil) }
+
+// deadlinesList — то же, но без тех общих дедлайнов, для которых hide вернул true.
+func (b *Bot) deadlinesList(who int64, hide func(d *storage.Deadline) bool) string {
 	loc := b.cfg.Location
 	now := time.Now().In(loc)
 	var list []*storage.Deadline
@@ -617,7 +625,7 @@ func (b *Bot) deadlinesText(who int64) string {
 		dead = s.SessionDead
 		last = s.LastDeadlineCheck
 		for _, d := range s.Deadlines {
-			if d.Time > now.Unix() {
+			if d.Time > now.Unix() && (hide == nil || !hide(d)) {
 				c := *d
 				list = append(list, &c)
 			}

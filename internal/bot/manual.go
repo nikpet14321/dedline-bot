@@ -45,6 +45,14 @@ const addHelp = `✍️ <b>Свой дедлайн</b> (то, чего нет в
 /edit номер новая_дата [время] [название] — изменить
 /del номер — удалить`
 
+// sharedNote — будет ли бот напоминать группе об общем дедлайне.
+func sharedNote(d *storage.Deadline) string {
+	if noRemind(d) {
+		return "Его сдают лично, поэтому о сроке напоминать не буду."
+	}
+	return "Напомню всей группе вместе с остальными."
+}
+
 const editorsOnly = "владелец бота, староста и зам"
 
 var (
@@ -235,7 +243,7 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 // addedScreen — ответ тому, кто добавил свой дедлайн.
 func (b *Bot) addedScreen(d *storage.Deadline, who int64) screen {
 	line, n := deadlineLine(d, b.cfg.Location, b.now()), -d.ID
-	text := fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню всей группе вместе с остальными.", n, line)
+	text := fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\n%s", n, line, sharedNote(d))
 	var share []tgbotapi.InlineKeyboardButton
 	if d.Kind == personalKind {
 		text = fmt.Sprintf("✅ Добавил личный дедлайн №%d:\n%s\n\nЕго видишь только ты. Напомню здесь, в личке.", n, line)
@@ -273,6 +281,7 @@ func (b *Bot) saveManual(when time.Time, course, name string, by *tgbotapi.User,
 		s.ManualSeq++
 		d.ID = -int64(s.ManualSeq)
 		markPassed(&d, b.now())
+		setPlaces(s, &d)
 		c := d
 		to[manualKey(s.ManualSeq)] = &c
 	})
@@ -404,6 +413,7 @@ func (b *Bot) editManual(ctx context.Context, n int, when time.Time, course, nam
 			d.Time, d.Sent = when.Unix(), map[string]bool{}
 			markPassed(d, b.now())
 		}
+		setPlaces(s, d)
 		cur = *d
 	})
 	if !found {
@@ -447,6 +457,7 @@ func (b *Bot) shareManual(ctx context.Context, n int, by *tgbotapi.User, who int
 		d.Kind, d.OwnerID, d.AddedBy, d.Sent = manualKind, 0, userName(by), map[string]bool{}
 		markPassed(d, b.now())
 		s.Deadlines[manualKey(n)] = d
+		setPlaces(s, d)
 		out = *d
 	})
 	if !found {

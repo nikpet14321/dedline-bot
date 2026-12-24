@@ -99,9 +99,9 @@ func (b *Bot) futureDeadlines() []*storage.Deadline {
 	return list
 }
 
-// pinnedContent — текст и кнопки закреплённого сообщения.
+// pinnedContent — текст и кнопки закреплённого сообщения. Очных работ в нём нет, только их число.
 func (b *Bot) pinnedContent() (string, *tgbotapi.InlineKeyboardMarkup) {
-	text := strings.Replace(b.deadlinesText(0), "📋 <b>Дедлайны</b>", "📌 <b>Дедлайны</b> <i>· обновляется само</i>", 1)
+	text := strings.Replace(b.deadlinesList(0, noRemind), "📋 <b>Дедлайны</b>", "📌 <b>Дедлайны</b> <i>· обновляется само</i>", 1)
 	if utf8.RuneCountInString(text) > pinnedLimit {
 		r := []rune(text)[:pinnedLimit]
 		cut := string(r)
@@ -110,8 +110,21 @@ func (b *Bot) pinnedContent() (string, *tgbotapi.InlineKeyboardMarkup) {
 		}
 		text = cut + "\n\n… остальное — /deadlines"
 	}
+	list := b.futureDeadlines()
+	all := len(list)
+	list = slices.DeleteFunc(list, noRemind)
+	if n := all - len(list); n > 0 {
+		where := "/deadlines"
+		if b.appLink() != "" {
+			where = "смотри в приложении"
+		}
+		if len(list) == 0 {
+			text = strings.Replace(text, noDeadlines, "📌 <b>Дедлайны</b>\n\nТаких, о которых нужно напоминать, сейчас нет.", 1)
+		}
+		text = strings.TrimRight(text, "\n") + fmt.Sprintf("\n\n🏫 Сдать лично: %d, %s", n, where)
+	}
 	var kb *tgbotapi.InlineKeyboardMarkup
-	rows := deadlineButtons(b.futureDeadlines(), b.cfg.Location, 5)
+	rows := deadlineButtons(list, b.cfg.Location, 5)
 	if link := b.appLink(); link != "" {
 		rows = append(rows, row(tgbotapi.NewInlineKeyboardButtonURL(appButtonText, link)))
 	}
