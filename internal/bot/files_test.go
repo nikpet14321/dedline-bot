@@ -170,9 +170,8 @@ func TestFilesUpload(tt *testing.T) {
 	t.press(10, "f:n:3")
 	t.want(t.msg(10, tgbotapi.Message{Text: "физика"}), "Сохранено: Физика")
 
-	// Не PDF, фото, чужие и группа.
-	t.want(t.msg(10, tgbotapi.Message{Document: &tgbotapi.Document{FileID: "x", FileName: "virus.pdf", MimeType: "application/x-msdownload"}}), "только PDF")
-	t.want(t.msg(10, tgbotapi.Message{Photo: []tgbotapi.PhotoSize{{FileID: "p"}}}), "нужен файл PDF")
+	// Неподходящий файл, чужие и группа.
+	t.want(t.msg(10, tgbotapi.Message{Document: &tgbotapi.Document{FileID: "x", FileName: "virus.pdf", MimeType: "application/x-msdownload"}}), "не подойдёт")
 	t.want(t.pdf(11, "чужой", "Физика", ""), "Файлы добавляют владелец бота, староста и зам", "/files")
 	t.want(t.pdf(12, "чужой", "Физика", ""), "Файлы добавляют")
 	if got := t.msg(10, tgbotapi.Message{Chat: &tgbotapi.Chat{ID: groupID, Type: "supergroup"}, Document: &tgbotapi.Document{FileID: "g", FileName: "g.pdf"}}); got != "" {

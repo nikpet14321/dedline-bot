@@ -215,6 +215,10 @@ func (b *Bot) webHandler() http.Handler {
 		"GET /api/files":                  b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
 		"POST /api/files/{id}/send":       b.guard(forAll, b.apiSendFile),
 		"POST /api/files/{id}/delete":     b.guard(forAll, b.apiDeleteFile),
+		"POST /api/files/{id}/exam":       b.guard(forAll, b.apiFileExam),
+		"GET /api/semesters":              b.guard(forMember, b.apiSemesters),
+		"POST /api/semesters":             b.guard(forAdmin, b.apiNewSemester),
+		"POST /api/semesters/{id}/return": b.guard(forAdmin, b.apiReturnSemester),
 		"GET /api/tickets":                b.guard(forAll, b.apiTickets),
 		"POST /api/tickets":               b.guard(forMember, b.apiOpenTicket, maxPhotoBody),
 		"POST /api/tickets/{id}/{do}":     b.guard(forAll, b.apiTicketDo, maxPhotoBody), // чьё обращение, проверяет сам обработчик
@@ -225,6 +229,9 @@ func (b *Bot) webHandler() http.Handler {
 		"POST /api/deadlines/parse":       b.guard(forMember, b.apiParseDeadline),
 		"POST /api/deadlines/{n}":         b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
 		"POST /api/deadlines/{n}/delete":  b.guard(forAll, b.apiDeleteDeadline),
+		"POST /api/ask":                   b.guard(forMember, b.apiAsk),
+		"GET /api/notify":                 b.guard(forMember, b.apiNotify),
+		"POST /api/notify":                b.guard(forMember, b.apiSaveNotify),
 		"GET /api/grades":                 b.guard(forAdmin, b.apiGrades),
 		"GET /api/courses":                b.guard(forAdmin, b.apiCourses),
 		"GET /api/notifications":          b.guard(forAdmin, b.apiNotifications),

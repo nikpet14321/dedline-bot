@@ -205,12 +205,14 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 			}
 			if od.Kind == manualKind { // своих дедлайнов в СДО и не должно быть — чистим только давно прошедшие
 				if od.Time < now.Add(-48*time.Hour).Unix() {
+					s.KeepPast(*od)
 					delete(s.Deadlines, id)
 				}
 				continue
 			}
 			switch {
 			case od.Time < now.Add(-48*time.Hour).Unix():
+				s.KeepPast(*od)
 				delete(s.Deadlines, id) // давно прошёл — чистим
 			case od.Time > now.Unix() && od.Time < windowEnd.Unix():
 				removed = append(removed, od) // был в календаре, а теперь пропал
@@ -324,13 +326,17 @@ func takeReminders(ds map[string]*storage.Deadline, now time.Time, quiet bool) [
 			d.Sent[reminders[i].key] = true
 		}
 	}
+	sortReminders(items)
+	return items
+}
+
+func sortReminders(items []reminderItem) {
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].order != items[j].order {
 			return items[i].order > items[j].order // сначала самые срочные
 		}
 		return items[i].d.Time < items[j].d.Time
 	})
-	return items
 }
 
 func reminderMessage(head string, items []reminderItem, loc *time.Location, now time.Time) (string, *tgbotapi.InlineKeyboardMarkup) {
@@ -380,6 +386,7 @@ func (b *Bot) sendReminders(ctx context.Context) {
 		text, kb := reminderMessage("Напоминание о личных дедлайнах", items, loc, now)
 		b.sendKB(ctx, id, text, kb) // мимо ленты событий: её видят все
 	}
+	b.sendNotify(ctx, now)
 }
 
 // notifyKeyboard — ссылки на задания из уведомления и кнопка со всеми дедлайнами.

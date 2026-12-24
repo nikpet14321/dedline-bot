@@ -64,7 +64,7 @@ func TestWeekView(t *testing.T) {
 	loc, cal := realSchedule(t)
 	mon := time.Date(2026, 12, 21, 0, 0, 0, 0, loc)
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, loc)
-	text := weekView(cal.Lessons, cal.Weeks, mon, now, loc)
+	text := weekView(cal.Lessons, cal.Weeks, mon, now, loc, nil)
 	t.Logf("\n%s", text)
 	for _, want := range []string{"📅 <b>Неделя 21–27 декабря</b>", "17 неделя", "<b>Вт, 22.12</b> · сегодня", "Всего"} {
 		if !strings.Contains(text, want) {
