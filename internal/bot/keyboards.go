@@ -21,6 +21,7 @@ import (
 //	dl          — дедлайны
 //	menu        — главное меню
 //	st          — статус (только владелец)
+//	f:…         — файлы с домашкой, см. files.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
 
@@ -292,6 +293,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		}
 		answer = "🗑 Удалено"
 		sc = screen{"🗑 <b>Дедлайн удалён</b>\n\n" + line, keyboard(row(btn("📋 Все дедлайны", "dl")))}
+	case strings.HasPrefix(data, "f:"):
+		if sc, answer = b.fileCallback(ctx, cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
 	case data == "menu":
 		sc = b.menuScreen(cq.From.ID, private)
 	case data == "st" || data == "chk":

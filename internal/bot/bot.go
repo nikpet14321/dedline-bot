@@ -54,6 +54,9 @@ type Bot struct {
 
 	teachers teacherCache // расписания преподавателей для приложения
 
+	members memberCache      // кто точно состоит в чате группы
+	naming  map[int64]naming // кто сейчас вписывает предмет для файла; только для цикла обновлений
+
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
@@ -145,6 +148,7 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
 		tgbotapi.BotCommand{Command: "add", Description: "Добавить свой дедлайн"},
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
+		tgbotapi.BotCommand{Command: "files", Description: "Домашние задания в PDF"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
 	)
 	if b.appEnabled() {
@@ -342,11 +346,17 @@ func (b *Bot) isAdminID(id int64) bool {
 }
 
 func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
+	if m.Chat.IsPrivate() && b.handlePrivate(m) {
+		return
+	}
 	if !m.IsCommand() {
 		return
 	}
 	switch m.Command() {
 	case "start", "help", "menu":
+		if m.Command() == "start" && b.startFiles(m) {
+			return
+		}
 		admin := b.isAdmin(m) && m.Chat.IsPrivate()
 		b.replyMarkup(m, b.helpText(admin), b.withAppButton(menuKeyboard(admin), m.Chat.IsPrivate()))
 	case "app":
@@ -367,6 +377,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdEdit(ctx, m)
 	case "del":
 		b.cmdDel(ctx, m)
+	case "files", "hw":
+		b.cmdFiles(m)
 	case "exams", "exam", "session":
 		b.replyScreen(m, b.examsScreen())
 	case "today":
@@ -415,10 +427,13 @@ func (b *Bot) helpText(admin bool) string {
 /exams — зачёты, экзамены и сколько до сессии
 /add — добавить свой дедлайн (чего нет в СДО)
 /manual — свои дедлайны
+/files — домашние задания в PDF
 /chatid — ID этого чата
 /myid — твой Telegram ID` + appHelp + `
 
 В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час.
+
+Чтобы поделиться домашкой, пришли мне в личку файл PDF.
 
 Или просто жми кнопки 👇`
 	if admin {

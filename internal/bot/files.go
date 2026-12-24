@@ -1,0 +1,729 @@
+package bot
+
+// Домашние задания в PDF. Участник группы присылает файл боту в личку и выбирает предмет,
+// остальные скачивают его через приложение или /files.
+// Сам файл лежит на серверах Telegram, у бота хранится только ссылка на него (file_id).
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+
+	"dedline-bot/internal/storage"
+	"dedline-bot/internal/webapp"
+)
+
+const (
+	maxFiles       = 2000 // защита от бесконечного роста state.json
+	maxFileTitle   = 120
+	maxFileSubject = 100
+	filesInList    = 30 // сколько файлов предмета показывать кнопками в чате
+	draftTTL       = 7 * 24 * time.Hour
+	namingTTL      = time.Hour
+	memberTTL      = 10 * time.Minute
+)
+
+const filesHelp = "Чтобы добавить домашку, пришли мне сюда, в личку, файл PDF. Предмет можно написать в подписи: <code>Физика</code> или <code>Физика: ДЗ 5</code>."
+
+// ---------- кто может пользоваться ----------
+
+type memberCache struct {
+	mu    sync.Mutex
+	until map[int64]time.Time // до какого времени верим, что человек в группе
+}
+
+// isMember проверяет через Telegram, состоит ли человек в чате группы. Отказ не запоминаем:
+// человека могли только что добавить.
+func (b *Bot) isMember(id int64) (bool, error) {
+	if b.isEditorID(id) {
+		return true, nil
+	}
+	if b.cfg.GroupChatID == 0 {
+		return false, nil
+	}
+	now := b.now()
+	b.members.mu.Lock()
+	known := now.Before(b.members.until[id])
+	b.members.mu.Unlock()
+	if known {
+		return true, nil
+	}
+	cm, err := b.api.GetChatMember(tgbotapi.GetChatMemberConfig{ChatConfigWithUser: tgbotapi.ChatConfigWithUser{ChatID: b.cfg.GroupChatID, UserID: id}})
+	if err != nil {
+		var te *tgbotapi.Error
+		if errors.As(err, &te) && te.Code == http.StatusBadRequest {
+			msg := strings.ToLower(te.Message)
+			for _, s := range []string{"user not found", "member not found", "participant_id_invalid", "user_id_invalid"} {
+				if strings.Contains(msg, s) {
+					return false, nil
+				}
+			}
+		}
+		return false, err
+	}
+	ok := cm.IsCreator() || cm.IsAdministrator() || cm.Status == "member" || cm.Status == "restricted" && cm.IsMember
+	if ok {
+		b.members.mu.Lock()
+		if b.members.until == nil || len(b.members.until) > 1000 {
+			b.members.until = map[int64]time.Time{}
+		}
+		b.members.until[id] = now.Add(memberTTL)
+		b.members.mu.Unlock()
+	}
+	return ok, nil
+}
+
+const (
+	notMember     = "Файлы с домашкой доступны только участникам чата группы."
+	memberUnknown = "Не получилось проверить, что ты в чате группы. Попробуй чуть позже."
+)
+
+// memberProblem — что ответить тому, кому файлы недоступны. Пусто — можно.
+func (b *Bot) memberProblem(id int64) string {
+	ok, err := b.isMember(id)
+	switch {
+	case err != nil:
+		log.Printf("файлы: не удалось проверить участника группы: %v", err)
+		return memberUnknown
+	case !ok:
+		return notMember
+	}
+	return ""
+}
+
+// ---------- предметы ----------
+
+func plain(s string) string { return strings.ReplaceAll(strings.ToLower(clean(s)), "ё", "е") }
+
+func subjectHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:4])
+}
+
+// fileSubjects — предметы из расписания и те, что уже вписали вручную.
+func (b *Bot) fileSubjects() []string {
+	seen := map[string]bool{}
+	var list []string
+	add := func(s string) {
+		if s = clean(s); s != "" && !seen[plain(s)] {
+			seen[plain(s)] = true
+			list = append(list, s)
+		}
+	}
+	b.store.View(func(s *storage.State) {
+		for _, l := range s.Lessons {
+			if !l.AllDay {
+				_, title := splitType(l)
+				add(title)
+			}
+		}
+		if len(list) == 0 {
+			for _, c := range s.Courses {
+				add(c.Name)
+			}
+		}
+		for _, f := range s.Files {
+			add(f.Subject)
+		}
+	})
+	sort.Strings(list)
+	return list
+}
+
+// matchSubject ищет предмет по названию, сокращению («АиСД») или началу названия.
+func matchSubject(list []string, s string) string {
+	q := plain(s)
+	if q == "" {
+		return ""
+	}
+	var starts []string
+	for _, x := range list {
+		if plain(x) == q || plain(courseAbbr(x)) == q {
+			return x
+		}
+		if strings.HasPrefix(plain(x), q) {
+			starts = append(starts, x)
+		}
+	}
+	if len(starts) == 1 && len([]rune(q)) >= 4 {
+		return starts[0]
+	}
+	return ""
+}
+
+// readCaption достаёт из подписи к файлу предмет и название. Что не понял — оставляет пустым.
+func readCaption(list []string, caption string) (subject, title string) {
+	caption = clean(caption)
+	if s := matchSubject(list, caption); s != "" {
+		return s, ""
+	}
+	if i := strings.Index(caption, ":"); i > 0 {
+		if s := matchSubject(list, caption[:i]); s != "" {
+			return s, clean(caption[i+1:])
+		}
+	}
+	return "", caption
+}
+
+// ---------- хранение ----------
+
+func (b *Bot) canDropFile(f storage.HomeworkFile, id int64) bool {
+	return f.UserID == id || b.isEditorID(id)
+}
+
+// readyFiles — файлы, у которых уже выбран предмет, от новых к старым.
+func (b *Bot) readyFiles() []storage.HomeworkFile {
+	var list []storage.HomeworkFile
+	b.store.View(func(s *storage.State) {
+		for i := len(s.Files) - 1; i >= 0; i-- {
+			if s.Files[i].Subject != "" {
+				list = append(list, s.Files[i])
+			}
+		}
+	})
+	return list
+}
+
+func sameSet(a, b storage.HomeworkFile) bool {
+	return a.ID == b.ID || a.Album != "" && a.Album == b.Album && a.UserID == b.UserID
+}
+
+// fileSet — файл №id и те, что прислали вместе с ним одним сообщением.
+func (b *Bot) fileSet(id int) []storage.HomeworkFile {
+	var set []storage.HomeworkFile
+	b.store.View(func(s *storage.State) {
+		i := slices.IndexFunc(s.Files, func(f storage.HomeworkFile) bool { return f.ID == id })
+		if i < 0 {
+			return
+		}
+		for _, f := range s.Files {
+			if sameSet(f, s.Files[i]) {
+				set = append(set, f)
+			}
+		}
+	})
+	return set
+}
+
+func (b *Bot) updateSet(set []storage.HomeworkFile, fn func(f *storage.HomeworkFile)) error {
+	return b.store.Update(func(s *storage.State) {
+		for i := range s.Files {
+			if slices.ContainsFunc(set, func(f storage.HomeworkFile) bool { return f.ID == s.Files[i].ID }) {
+				fn(&s.Files[i])
+			}
+		}
+	})
+}
+
+func (b *Bot) dropFiles(set []storage.HomeworkFile) error {
+	return b.store.Update(func(s *storage.State) {
+		s.Files = slices.DeleteFunc(s.Files, func(x storage.HomeworkFile) bool {
+			return slices.ContainsFunc(set, func(f storage.HomeworkFile) bool { return f.ID == x.ID })
+		})
+	})
+}
+
+// ---------- приём файла в личке ----------
+
+type naming struct {
+	file int
+	at   time.Time
+}
+
+// handlePrivate разбирает то, что прислали в личку не командой. false — это не про файлы.
+func (b *Bot) handlePrivate(m *tgbotapi.Message) bool {
+	switch {
+	case m.From == nil:
+		return false
+	case m.Document != nil:
+		b.takeFile(m)
+		return true
+	case len(m.Photo) > 0:
+		b.reply(m, "Фото я не сохраняю, нужен файл PDF. "+filesHelp)
+		return true
+	case m.Text != "" && !m.IsCommand():
+		return b.takeSubject(m)
+	}
+	return false
+}
+
+func isPDF(d *tgbotapi.Document) bool {
+	byName := strings.EqualFold(filepath.Ext(d.FileName), ".pdf")
+	switch strings.ToLower(d.MimeType) {
+	case "application/pdf":
+		return true
+	case "", "application/octet-stream": // некоторые приложения не сообщают тип
+		return byName
+	}
+	return false
+}
+
+func (b *Bot) takeFile(m *tgbotapi.Message) {
+	d := m.Document
+	if problem := b.memberProblem(m.From.ID); problem != "" {
+		b.reply(m, problem)
+		return
+	}
+	if !isPDF(d) {
+		b.reply(m, "Принимаю только PDF. Сохрани документ в этом формате и пришли ещё раз.")
+		return
+	}
+	subject, title := readCaption(b.fileSubjects(), m.Caption)
+	if title == "" {
+		title = clean(strings.TrimSuffix(d.FileName, filepath.Ext(d.FileName)))
+	}
+	if title == "" {
+		title = "Без названия"
+	}
+	now := b.now()
+	f := storage.HomeworkFile{FileID: d.FileID, UniqueID: d.FileUniqueID, Title: cut(title, maxFileTitle), Size: int64(d.FileSize),
+		Subject: subject, UserID: m.From.ID, Author: userName(m.From), At: now, Album: m.MediaGroupID}
+
+	var twin *storage.HomeworkFile
+	full, asked := false, false
+	err := b.store.Update(func(s *storage.State) {
+		// Незаконченные загрузки: брошенные давно и этот же файл, присланный повторно.
+		s.Files = slices.DeleteFunc(s.Files, func(x storage.HomeworkFile) bool {
+			return x.Subject == "" && (now.Sub(x.At) > draftTTL || x.UserID == f.UserID && x.UniqueID == f.UniqueID)
+		})
+		for _, x := range s.Files {
+			if x.UniqueID == f.UniqueID && f.UniqueID != "" && x.Subject != "" {
+				c := x
+				twin = &c
+				return
+			}
+		}
+		if full = len(s.Files) >= maxFiles; full {
+			return
+		}
+		s.FileSeq++
+		f.ID = s.FileSeq
+		// Несколько файлов одним сообщением приходят по одному: предмет у них общий.
+		for _, x := range s.Files {
+			if sameSet(x, f) {
+				asked = asked || x.Subject == ""
+				if f.Subject == "" {
+					f.Subject = x.Subject
+				}
+			}
+		}
+		s.Files = append(s.Files, f)
+		if f.Subject != "" {
+			for i := range s.Files {
+				if sameSet(s.Files[i], f) && s.Files[i].Subject == "" {
+					s.Files[i].Subject = f.Subject
+				}
+			}
+		}
+	})
+	switch {
+	case err != nil:
+		log.Printf("файлы: не удалось сохранить: %v", err)
+		b.reply(m, "❌ Не получилось сохранить файл. Попробуй ещё раз.")
+	case twin != nil:
+		b.reply(m, fmt.Sprintf("Такой файл уже есть: <b>%s</b>, «%s». Прислал(а) %s.", esc(twin.Subject), esc(twin.Title), esc(twin.Author)))
+	case full:
+		b.reply(m, "❌ Файлов уже слишком много. Попроси владельца бота удалить старые.")
+	case f.Subject != "":
+		b.replyScreen(m, b.savedScreen(f.ID))
+	case !asked: // про остальные файлы того же сообщения не переспрашиваем
+		b.replyScreen(m, b.pickScreen(f.ID))
+	}
+}
+
+// takeSubject — человек нажал «Другой предмет» и написал название.
+func (b *Bot) takeSubject(m *tgbotapi.Message) bool {
+	n, ok := b.naming[m.From.ID]
+	if !ok || b.now().Sub(n.at) > namingTTL {
+		return false
+	}
+	name := clean(m.Text)
+	if len([]rune(name)) > maxFileSubject {
+		b.reply(m, fmt.Sprintf("Слишком длинно: можно до %d символов. Напиши короче.", maxFileSubject))
+		return true
+	}
+	delete(b.naming, m.From.ID)
+	if s := matchSubject(b.fileSubjects(), name); s != "" {
+		name = s // чтобы «физика» и «Физика» не стали двумя предметами
+	}
+	set := b.fileSet(n.file)
+	if len(set) == 0 {
+		b.reply(m, "Этого файла уже нет. Пришли его ещё раз.")
+		return true
+	}
+	if err := b.updateSet(set, func(f *storage.HomeworkFile) { f.Subject = name }); err != nil {
+		log.Printf("файлы: не удалось сохранить предмет: %v", err)
+		b.reply(m, "❌ Не получилось сохранить. Попробуй ещё раз.")
+		return true
+	}
+	b.replyScreen(m, b.savedScreen(n.file))
+	return true
+}
+
+// ---------- экраны в личке ----------
+//
+// Данные кнопок: f:l — предметы, f:h:хеш — файлы предмета, f:g:№ — прислать файл;
+// для своего файла: f:c:№ — выбрать предмет, f:s:№:хеш — поставить его, f:n:№ — вписать свой,
+// f:k:№ — вернуться к файлу, f:a:№ — сообщить группе, f:x:№ — удалить? f:X:№ — удалить.
+
+func fileLines(set []storage.HomeworkFile) string {
+	var sb strings.Builder
+	for _, f := range set {
+		sb.WriteString("📄 " + esc(f.Title) + "\n")
+	}
+	return sb.String()
+}
+
+func (b *Bot) pickScreen(id int) screen {
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, s := range b.fileSubjects() {
+		if len(rows) == 60 { // больше Telegram может не принять
+			break
+		}
+		rows = append(rows, row(btn(cut(s, 60), fmt.Sprintf("f:s:%d:%s", id, subjectHash(s)))))
+	}
+	rows = append(rows, row(btn("✍️ Другой предмет", fmt.Sprintf("f:n:%d", id))))
+	return screen{"📚 <b>По какому предмету?</b>\n\n" + fileLines(b.fileSet(id)), keyboard(rows...)}
+}
+
+func (b *Bot) savedScreen(id int) screen {
+	set := b.fileSet(id)
+	if len(set) == 0 {
+		return screen{"Этого файла уже нет.", keyboard(row(btn("📚 Все файлы", "f:l")))}
+	}
+	key := func(a string) string { return fmt.Sprintf("f:%s:%d", a, id) }
+	var tell []tgbotapi.InlineKeyboardButton
+	if b.cfg.GroupChatID != 0 && slices.ContainsFunc(set, func(f storage.HomeworkFile) bool { return !f.Announced }) {
+		tell = row(btn("📣 Сообщить группе", key("a")))
+	}
+	where := "по команде /files"
+	if b.appEnabled() {
+		where = "в приложении на вкладке «Файлы» или " + where
+	}
+	return screen{fmt.Sprintf("✅ <b>Сохранено: %s</b>\n\n%s\nСкачать могут все участники группы: %s.", esc(set[0].Subject), fileLines(set), where),
+		keyboard(tell, row(btn("✏️ Сменить предмет", key("c")), btn("🗑 Удалить", key("x"))))}
+}
+
+func (b *Bot) filesScreen() screen {
+	files := b.readyFiles()
+	if len(files) == 0 {
+		return screen{"📚 <b>Домашние задания</b>\n\nПока ни одного файла. " + filesHelp, nil}
+	}
+	count := map[string]int{}
+	var subjects []string
+	for _, f := range files {
+		if count[f.Subject]++; count[f.Subject] == 1 {
+			subjects = append(subjects, f.Subject)
+		}
+	}
+	sort.Strings(subjects)
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, s := range subjects {
+		if len(rows) == 60 {
+			break
+		}
+		rows = append(rows, row(btn(fmt.Sprintf("%s · %d", cut(s, 50), count[s]), "f:h:"+subjectHash(s))))
+	}
+	return screen{"📚 <b>Домашние задания</b>\n\nВыбери предмет. " + filesHelp, keyboard(rows...)}
+}
+
+func (b *Bot) subjectScreen(hash string) screen {
+	var rows [][]tgbotapi.InlineKeyboardButton
+	subject, total := "", 0
+	for _, f := range b.readyFiles() {
+		if subjectHash(f.Subject) != hash {
+			continue
+		}
+		subject = f.Subject
+		if total++; total <= filesInList {
+			rows = append(rows, row(btn(cut("📄 "+f.At.In(b.cfg.Location).Format("02.01")+" · "+f.Title, 60), fmt.Sprintf("f:g:%d", f.ID))))
+		}
+	}
+	if total == 0 {
+		return b.filesScreen()
+	}
+	text := "📚 <b>" + esc(subject) + "</b>\n\nНажми на файл, и я пришлю его сюда."
+	if total > filesInList {
+		text += fmt.Sprintf(" Здесь последние %d из %d.", filesInList, total)
+	}
+	return screen{text, keyboard(append(rows, row(btn("◀️ Все предметы", "f:l")))...)}
+}
+
+// fileLink открывает личку с ботом, и он сразу присылает файл.
+func (b *Bot) fileLink(arg string) string {
+	name := b.botName()
+	if name == "" {
+		return ""
+	}
+	return "https://t.me/" + name + "?start=" + arg
+}
+
+func (b *Bot) botName() string {
+	if b.api == nil {
+		return ""
+	}
+	return b.api.Self.UserName
+}
+
+func (b *Bot) cmdFiles(m *tgbotapi.Message) {
+	if !m.Chat.IsPrivate() {
+		var kb *tgbotapi.InlineKeyboardMarkup
+		if link := b.fileLink("files"); link != "" {
+			kb = keyboard(row(tgbotapi.NewInlineKeyboardButtonURL("📚 Открыть файлы", link)))
+		}
+		b.replyKB(m, "📚 Домашние задания — у меня в личке.", kb)
+		return
+	}
+	if m.From == nil {
+		return
+	}
+	if problem := b.memberProblem(m.From.ID); problem != "" {
+		b.reply(m, problem)
+		return
+	}
+	b.replyScreen(m, b.filesScreen())
+}
+
+// startFiles обрабатывает ссылки ?start=files и ?start=f12. false — это обычный /start.
+func (b *Bot) startFiles(m *tgbotapi.Message) bool {
+	arg := strings.TrimSpace(m.CommandArguments())
+	if !m.Chat.IsPrivate() || m.From == nil {
+		return false
+	}
+	if arg == "files" {
+		b.cmdFiles(m)
+		return true
+	}
+	num, found := strings.CutPrefix(arg, "f")
+	id, err := strconv.Atoi(num)
+	if !found || err != nil {
+		return false
+	}
+	if problem := b.memberProblem(m.From.ID); problem != "" {
+		b.reply(m, problem)
+		return true
+	}
+	sent := false
+	for _, f := range b.fileSet(id) {
+		if f.Subject == "" {
+			continue
+		}
+		sent = true
+		if problem := b.sendFile(m.Chat.ID, f); problem != "" {
+			b.reply(m, "❌ "+problem)
+			return true
+		}
+	}
+	if !sent {
+		b.reply(m, "Этот файл уже удалили. Остальные — в /files.")
+	}
+	return true
+}
+
+// sendFile присылает файл в личку. Возвращает, что ответить, если не вышло.
+func (b *Bot) sendFile(chatID int64, f storage.HomeworkFile) (problem string) {
+	doc := tgbotapi.NewDocument(chatID, tgbotapi.FileID(f.FileID))
+	doc.ParseMode = tgbotapi.ModeHTML
+	doc.Caption = fmt.Sprintf("<b>%s</b>\n%s\n\nПрислал(а) %s, %s", esc(f.Subject), esc(f.Title), esc(f.Author), f.At.In(b.cfg.Location).Format("02.01.2006"))
+	_, err := b.api.Send(doc)
+	if err == nil {
+		return ""
+	}
+	log.Printf("файлы: не удалось отправить №%d: %v", f.ID, err)
+	var te *tgbotapi.Error
+	if errors.As(err, &te) {
+		switch {
+		case te.Code == http.StatusForbidden:
+			return "Я не могу написать тебе первым. Открой личку с ботом, нажми «Старт» и попробуй ещё раз."
+		case te.Code == http.StatusTooManyRequests:
+			return "Слишком много файлов подряд. Подожди немного и попробуй ещё раз."
+		case te.Code == http.StatusBadRequest:
+			return "Telegram не отдаёт этот файл. Попроси того, кто его добавил, прислать ещё раз."
+		}
+	}
+	return "Не получилось отправить файл. Попробуй ещё раз."
+}
+
+// announceFiles сообщает группе о новых файлах. Второй раз о том же не пишет.
+func (b *Bot) announceFiles(ctx context.Context, id int) (answer string) {
+	set := b.fileSet(id)
+	var fresh []storage.HomeworkFile
+	b.updateSet(set, func(f *storage.HomeworkFile) {
+		if !f.Announced && f.Subject != "" {
+			f.Announced = true
+			fresh = append(fresh, *f)
+		}
+	})
+	if len(fresh) == 0 {
+		return "Группа об этом уже знает"
+	}
+	var kb *tgbotapi.InlineKeyboardMarkup
+	if link := b.fileLink(fmt.Sprintf("f%d", id)); link != "" {
+		kb = keyboard(row(tgbotapi.NewInlineKeyboardButtonURL("📥 Скачать", link)))
+	}
+	b.postGroup(ctx, fmt.Sprintf("📚 <b>Домашка: %s</b>\n\n%s\nПрислал(а) %s", esc(fresh[0].Subject), fileLines(fresh), esc(fresh[0].Author)), kb)
+	if b.quietNow() {
+		return "Сейчас тихие часы. Напишу группе утром"
+	}
+	return "📣 Написал в группу"
+}
+
+// fileCallback — нажатия на кнопки f:…. Пустой экран — сообщение не меняем.
+func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc screen, answer string) {
+	if problem := b.memberProblem(cq.From.ID); problem != "" {
+		return screen{}, problem
+	}
+	p := strings.Split(cq.Data, ":")
+	action, arg, hash := p[1], "", ""
+	if len(p) > 2 {
+		arg = p[2]
+	}
+	if len(p) > 3 {
+		hash = p[3]
+	}
+	switch action {
+	case "l":
+		return b.filesScreen(), ""
+	case "h":
+		return b.subjectScreen(arg), ""
+	}
+
+	id, _ := strconv.Atoi(arg)
+	set := b.fileSet(id)
+	if len(set) == 0 {
+		return screen{}, "Этого файла уже нет"
+	}
+	if action == "g" {
+		for _, f := range set {
+			if f.ID == id && f.Subject != "" {
+				if problem := b.sendFile(cq.Message.Chat.ID, f); problem != "" {
+					return screen{}, problem
+				}
+				return screen{}, "📄 Отправил"
+			}
+		}
+		return screen{}, "Этого файла уже нет"
+	}
+	if !b.canDropFile(set[0], cq.From.ID) {
+		return screen{}, "Это может только тот, кто прислал файл, владелец бота и редакторы"
+	}
+	switch action {
+	case "c":
+		return b.pickScreen(id), ""
+	case "k":
+		return b.savedScreen(id), ""
+	case "s":
+		for _, s := range b.fileSubjects() {
+			if subjectHash(s) != hash {
+				continue
+			}
+			delete(b.naming, cq.From.ID)
+			if err := b.updateSet(set, func(f *storage.HomeworkFile) { f.Subject = s }); err != nil {
+				log.Printf("файлы: не удалось сохранить предмет: %v", err)
+				return screen{}, "Не получилось сохранить, попробуй ещё раз"
+			}
+			return b.savedScreen(id), "✅ Сохранено"
+		}
+		return b.pickScreen(id), "Такого предмета больше нет, выбери другой"
+	case "n":
+		if b.naming == nil {
+			b.naming = map[int64]naming{}
+		}
+		b.naming[cq.From.ID] = naming{id, b.now()}
+		return screen{"✍️ <b>Напиши название предмета</b> одним сообщением.\n\n" + fileLines(set), keyboard(row(btn("◀️ К списку предметов", fmt.Sprintf("f:c:%d", id))))}, ""
+	case "a":
+		answer = b.announceFiles(ctx, id)
+		return b.savedScreen(id), answer
+	case "x":
+		return screen{"🗑 <b>Удалить?</b>\n\n" + fileLines(set) + "\nОстальные больше не смогут скачать.", keyboard(
+			row(btn("🗑 Удалить", fmt.Sprintf("f:X:%d", id)), btn("Оставить", fmt.Sprintf("f:k:%d", id))))}, ""
+	case "X":
+		if err := b.dropFiles(set); err != nil {
+			log.Printf("файлы: не удалось удалить: %v", err)
+			return screen{}, "Не получилось удалить, попробуй ещё раз"
+		}
+		return screen{"🗑 <b>Удалено</b>\n\n" + fileLines(set), keyboard(row(btn("📚 Все файлы", "f:l")))}, "🗑 Удалено"
+	}
+	return screen{}, ""
+}
+
+// ---------- приложение ----------
+
+type fileDTO struct {
+	ID      int    `json:"id"`
+	Title   string `json:"title"`
+	Subject string `json:"subject"`
+	Author  string `json:"author"`
+	At      int64  `json:"at"`
+	Size    int64  `json:"size,omitempty"`
+	CanDrop bool   `json:"canDrop,omitempty"`
+}
+
+func (b *Bot) apiFiles(_ context.Context, _ *http.Request, u webapp.User) (any, error) {
+	list := []fileDTO{}
+	switch b.memberProblem(u.ID) {
+	case memberUnknown:
+		return nil, apiErr{http.StatusBadGateway, memberUnknown}
+	case notMember:
+		return map[string]any{"member": false, "files": list}, nil
+	}
+	for _, f := range b.readyFiles() {
+		list = append(list, fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, CanDrop: b.canDropFile(f, u.ID)})
+	}
+	return map[string]any{"member": true, "files": list}, nil
+}
+
+// fileFor находит файл из адреса запроса и проверяет, что человек в группе.
+func (b *Bot) fileFor(r *http.Request, u webapp.User) (storage.HomeworkFile, error) {
+	switch b.memberProblem(u.ID) {
+	case memberUnknown:
+		return storage.HomeworkFile{}, apiErr{http.StatusBadGateway, memberUnknown}
+	case notMember:
+		return storage.HomeworkFile{}, apiErr{http.StatusForbidden, notMember}
+	}
+	id, _ := strconv.Atoi(r.PathValue("id"))
+	for _, f := range b.readyFiles() {
+		if f.ID == id {
+			return f, nil
+		}
+	}
+	return storage.HomeworkFile{}, apiErr{http.StatusNotFound, "Этого файла уже нет."}
+}
+
+func (b *Bot) apiSendFile(_ context.Context, r *http.Request, u webapp.User) (any, error) {
+	f, err := b.fileFor(r, u)
+	if err != nil {
+		return nil, err
+	}
+	if problem := b.sendFile(u.ID, f); problem != "" { // в личке номер чата совпадает с ID человека
+		return nil, apiErr{http.StatusBadGateway, problem}
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (b *Bot) apiDeleteFile(_ context.Context, r *http.Request, u webapp.User) (any, error) {
+	f, err := b.fileFor(r, u)
+	if err != nil {
+		return nil, err
+	}
+	if !b.canDropFile(f, u.ID) {
+		return nil, apiErr{http.StatusForbidden, "Удалить файл может тот, кто его прислал, владелец бота и редакторы."}
+	}
+	if err := b.dropFiles([]storage.HomeworkFile{f}); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}

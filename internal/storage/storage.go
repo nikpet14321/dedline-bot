@@ -89,6 +89,21 @@ type GradeItem struct {
 	Total bool   `json:"total,omitempty"`
 }
 
+// HomeworkFile — домашнее задание в PDF, присланное боту в личку. Сам файл хранит Telegram.
+type HomeworkFile struct {
+	ID        int       `json:"id"`
+	FileID    string    `json:"file_id"`             // по нему бот пересылает файл
+	UniqueID  string    `json:"unique_id,omitempty"` // одинаковый у одинаковых файлов
+	Title     string    `json:"title"`
+	Subject   string    `json:"subject,omitempty"` // пусто — предмет ещё не выбрали, файл никому не виден
+	Size      int64     `json:"size,omitempty"`
+	UserID    int64     `json:"user_id"`
+	Author    string    `json:"author"`
+	At        time.Time `json:"at"`
+	Album     string    `json:"album,omitempty"` // общий у файлов из одного сообщения
+	Announced bool      `json:"announced,omitempty"`
+}
+
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
 type QueuedMsg struct {
 	Text string          `json:"text"`
@@ -148,6 +163,10 @@ type State struct {
 	NotifSeen int64 `json:"notif_seen,omitempty"`
 	// Номер последнего своего дедлайна (/add). Ключ в Deadlines — "m<номер>", ID — минус номер.
 	ManualSeq int `json:"manual_seq,omitempty"`
+
+	// Файлы с домашкой, от старых к новым, и номер последнего.
+	Files   []HomeworkFile `json:"files,omitempty"`
+	FileSeq int            `json:"file_seq,omitempty"`
 
 	// Последние сообщения бота — для ленты в приложении.
 	Feed []FeedItem `json:"feed,omitempty"`

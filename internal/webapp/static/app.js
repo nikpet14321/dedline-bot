@@ -142,6 +142,7 @@ const ICONS = {
   today: 'M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18',
   week: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4',
   due: 'M5 21V4M5 5h12l-2 4 2 4H5',
+  files: 'M13.5 3H7a1.5 1.5 0 0 0-1.5 1.5v15A1.5 1.5 0 0 0 7 21h10a1.5 1.5 0 0 0 1.5-1.5V8zM13.5 3v5h5M12 11.5v5M9.8 14.5l2.2 2.2 2.2-2.2',
   exam: 'M2 9l10-5 10 5-10 5zM6 11v5c3 3 9 3 12 0v-5',
   more: 'M4 7h16M4 12h16M4 17h16',
   look: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5',
@@ -221,7 +222,7 @@ const S = {
   tab: 'today', sub: null, arg: null, // открытая вкладка, страница поверх неё и её данные
   stack: [], // откуда пришли, для кнопки «Назад»
   syncError: '',
-  filter: 'all',
+  filter: 'all', fileFilter: 'all',
   pages: {}, // ответы разделов «Ещё»
 };
 
@@ -586,6 +587,61 @@ function deadlineForm(d) {
   h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, d ? 'Сохранить' : 'Добавить')));
 }
 
+// ---------- экран «Файлы» ----------
+
+const sizeText = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' МБ' : Math.max(1, Math.round(n / 1024)) + ' КБ');
+const fileInfo = (f) => [f.author, stamp(f.at).replace(/^(\d.*) в .*$/, '$1'), f.size && sizeText(f.size)].filter(Boolean).join(' · ');
+
+async function viewFiles() {
+  const { member, files } = await page('files');
+  const head = h('header.head', h('div', h('h1', 'Файлы'), h('p', 'Домашние задания в PDF')), member && h('button.add', { onclick: addFileSheet }, 'Добавить'));
+  if (!member) return [head, empty('Только для группы', 'Файлы видят участники чата группы. Вступи в него и открой вкладку ещё раз.')];
+  if (!files.length) return [head, empty('Пока ни одного файла', 'Пришли боту в личку PDF с домашкой, и он появится здесь у всей группы.')];
+  const subjects = [...new Set(files.map((f) => f.subject))].sort((a, b) => a.localeCompare(b, 'ru'));
+  if (!subjects.includes(S.fileFilter)) S.fileFilter = 'all';
+  const chip = (id, title) => h('button.chip', { 'aria-pressed': String(S.fileFilter === id), onclick: () => { buzz(); S.fileFilter = id; render(); } }, title);
+  return [
+    head,
+    subjects.length > 1 && h('div.chips', chip('all', 'Все'), subjects.map((s) => chip(s, s))),
+    subjects.filter((s) => S.fileFilter === 'all' || s === S.fileFilter).map((s) => {
+      const own = files.filter((f) => f.subject === s);
+      return h('div.group', h('h2', s, h('span.num', String(own.length))), h('div.list', own.map((f) =>
+        h('button.row.file', { onclick: () => fileSheet(f) }, icon('files', 24), h('span', f.title, h('small', fileInfo(f)))))));
+    }),
+  ];
+}
+
+// Открывает личку с ботом: туда приходят файлы и туда же их присылают.
+const chatButton = () => S.data.bot && atLeast('6.1') && h('button.btn', { onclick: () => { tg.openTelegramLink('https://t.me/' + S.data.bot); tg.close(); } }, 'Открыть чат с ботом');
+
+function addFileSheet() {
+  openSheet(h('h2', { id: 'sheet-title' }, 'Добавить домашку'), h('p.sub', 'Файл увидят все участники группы.'),
+    h('ol.steps', h('li', 'Открой личку с ботом.'), h('li', 'Прикрепи PDF как файл и отправь.'), h('li', 'Выбери предмет кнопкой под ответом бота.')),
+    h('p.note', 'Удалить файл потом сможешь ты, владелец бота и редакторы.'),
+    chatButton() || h('button.btn', { onclick: closeSheet }, 'Понятно'));
+}
+
+function fileSheet(f) {
+  openSheet(h('h2', { id: 'sheet-title' }, f.title), h('p.sub', f.subject), h('p.note', fileInfo(f)),
+    h('p.note', 'Бот пришлёт файл тебе в личку. Там его можно открыть и сохранить.'), h('p.err', { role: 'alert' }),
+    h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
+      await api('files/' + f.id + '/send', {});
+      buzz('success');
+      openSheet(h('h2', { id: 'sheet-title' }, 'Файл у тебя в личке'), h('p.sub', '«' + f.title + '» ждёт в чате с ботом.'), chatButton(), h('button.btn.plain', { onclick: closeSheet }, 'Остаться здесь'));
+    }) }, 'Скачать'),
+    f.canDrop && h('button.btn.danger', { onclick: () => confirmDropFile(f) }, 'Удалить файл'));
+}
+
+function confirmDropFile(f) {
+  openSheet(h('h2', { id: 'sheet-title' }, 'Удалить файл?'), h('p.sub', '«' + f.title + '». Группа больше не сможет его скачать.'), h('p.err', { role: 'alert' }),
+    h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
+      await api('files/' + f.id + '/delete', {});
+      delete S.pages.files;
+      closeSheet(); toast('Файл удалён', 'success'); await render();
+    }) }, 'Удалить'),
+    h('button.btn.plain', { onclick: closeSheet }, 'Оставить'));
+}
+
 // ---------- экран «Сессия» ----------
 
 function viewExam() {
@@ -732,7 +788,7 @@ function pageAbout() {
   const q = S.data.quiet;
   return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар на сегодня и завтра.\n\nО каждом дедлайне он напоминает пять раз: за 7 дней, 3 дня, день, 3 часа и час. Полоска под дедлайном показывает, какие из этих отметок уже прошли.'
     + (q ? '\n\nС ' + q.replace('–', ' до ') + ' бот молчит. Исключение — напоминания за 3 часа и за час.' : '')),
-  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'свои дедлайны'], ['/chatid, /myid', 'номера для настройки']]
+  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'свои дедлайны'], ['/files', 'домашка в PDF'], ['/chatid, /myid', 'номера для настройки']]
     .map(([a, b]) => h('div.row', h('span', a), h('span.v', b)))))];
 }
 
@@ -862,12 +918,13 @@ async function act(button, fn) {
 
 // ---------- навигация ----------
 
-const TABS = [['today', 'Сегодня', viewToday], ['week', 'Расписание', viewWeek], ['due', 'Дедлайны', viewDue], ['exam', 'Сессия', viewExam], ['more', 'Ещё', viewMore]];
+// Четвёртым идёт короткая подпись для нижней панели, если полная не помещается.
+const TABS = [['today', 'Сегодня', viewToday], ['week', 'Расписание', viewWeek, 'Пары'], ['due', 'Дедлайны', viewDue], ['files', 'Файлы', viewFiles], ['exam', 'Сессия', viewExam], ['more', 'Ещё', viewMore]];
 
 function drawTabs() {
   const nav = $('#tabs');
   if (!nav.childElementCount) { // панель создаём один раз, чтобы отметка вкладки ехала плавно
-    nav.append(h('span.ind'), ...TABS.map(([id, t]) => h('button', { onclick: () => go(id) }, icon(id), t, id === 'due' && h('span.cnt', { hidden: true }))));
+    nav.append(h('span.ind'), ...TABS.map(([id, t, , short]) => h('button', { onclick: () => go(id), 'aria-label': short && t }, icon(id), short || t, id === 'due' && h('span.cnt', { hidden: true }))));
     nav.hidden = false;
   }
   const hot = futureDeadlines().filter((d) => d.time - now() <= 86400).length, cnt = nav.querySelector('.cnt');
@@ -895,6 +952,7 @@ async function show(y = 0) {
 function go(tab) {
   buzz();
   if (tab === 'week' && S.tab === 'week' && !S.sub) { group.day = today(); group.mode = 'day'; }
+  if (tab === 'files') delete S.pages.files; // могли добавить новые
   S.tab = tab; S.sub = null; S.arg = null; S.stack = [];
   show();
 }
@@ -1081,7 +1139,11 @@ async function tick(maxAge = 5 * 60e3) {
   if (S.tab !== 'more') render();
 }
 setInterval(() => tick(), 30e3);
-document.addEventListener('visibilitychange', () => tick(60e3));
+document.addEventListener('visibilitychange', () => {
+  // Вернулись из чата с ботом: возможно, только что прислали файл.
+  if (!document.hidden && S.data && S.tab === 'files' && !S.sub && !$('#sheet').open) { delete S.pages.files; render(); }
+  tick(60e3);
+});
 
 async function start() {
   if (!initData) {
