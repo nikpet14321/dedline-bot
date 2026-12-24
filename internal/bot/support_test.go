@@ -41,7 +41,7 @@ func ticketCount(b *Bot) (n int) {
 func TestSupportWithAI(tt *testing.T) {
 	t := newFilesTest(tt)
 	f := &fakeAI{reply: "Нажми <Старт>"}
-	t.b.ai, t.b.cfg.AIDailyLimit = f, 3
+	t.b.ai, t.b.cfg.AIDailyLimit = f, 6 // считается каждое обращение, и неудачное тоже
 	ctx := context.Background()
 	ann := &tgbotapi.User{ID: 11, FirstName: "Аня", UserName: "anya"}
 
@@ -456,7 +456,7 @@ func TestWebTickets(tt *testing.T) {
 	if u, in := state(11); u != 1.0 || in != 0.0 {
 		t.Errorf("автору: %v %v", u, in)
 	}
-	post(10, "/1/seen", `{}`, 200)
+	post(10, "/1/seen", `{}`, 404)
 	if u, _ := state(11); u != 1.0 {
 		t.Error("чужой отметил прочитанным")
 	}

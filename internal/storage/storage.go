@@ -2,7 +2,9 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -266,8 +268,11 @@ type State struct {
 	Settings Settings `json:"settings,omitzero"`
 	// О каких зачётах и экзаменах уже напомнили: "20261225|экзамен|Физика" → за сколько дней.
 	ExamSent map[string]int `json:"exam_sent,omitempty"`
-	// Сколько дедлайнов ИИ разобрал из обычного текста и на сколько вопросов о расписании ответил: "20261224|<ID>" и "20261224|<ID>|ask" → раз.
+	// Сколько раз человек обращался к ИИ за день: "20261224|<ID>" — дедлайны обычным текстом, "20261224|<ID>|ask" — вопросы
+	// о расписании, "20261224|<ID>|support" — поддержка.
 	AIParsed map[string]int `json:"ai_parsed,omitempty"`
+	// Сколько раз человек писал в поддержку и предложку или звал владельца: "20261224|<ID>" → раз.
+	Contacts map[string]int `json:"contacts,omitempty"`
 
 	// Последние сообщения бота — для ленты в приложении.
 	Feed []FeedItem `json:"feed,omitempty"`
@@ -287,9 +292,10 @@ type State struct {
 }
 
 type Store struct {
-	mu   sync.Mutex
-	path string
-	s    *State
+	mu    sync.Mutex
+	path  string
+	s     *State
+	saved []byte // что сейчас лежит в файле
 }
 
 func Open(path string) (*Store, error) {
@@ -298,13 +304,24 @@ func Open(path string) (*Store, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	if len(data) > 0 {
+	if err == nil { // файл есть, значит, это не первый запуск
+		if len(bytes.TrimSpace(data)) == 0 {
+			return nil, fmt.Errorf("файл пустой: похоже, во время записи отключилось питание. %s", st.howToRestore())
+		}
 		if err := json.Unmarshal(data, st.s); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("файл повреждён (%w). %s", err, st.howToRestore())
 		}
 	}
 	st.s.init()
 	return st, nil
+}
+
+func (st *Store) howToRestore() string {
+	names := st.Backups()
+	if len(names) == 0 {
+		return "Резервных копий рядом нет. Чтобы начать с нуля, убери этот файл"
+	}
+	return fmt.Sprintf("Верни последнюю резервную копию: cp %s %s", filepath.Join(st.BackupDir(), names[len(names)-1]), st.path)
 }
 
 func (s *State) init() {
@@ -343,6 +360,9 @@ func (s *State) init() {
 	}
 	if s.AIParsed == nil {
 		s.AIParsed = map[string]int{}
+	}
+	if s.Contacts == nil {
+		s.Contacts = map[string]int{}
 	}
 	if s.TicketNums == nil {
 		s.TicketNums = map[string]int{}
@@ -414,9 +434,40 @@ func (st *Store) save() error {
 			return err
 		}
 	}
-	tmp := st.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if bytes.Equal(data, st.saved) { // ничего не поменялось, диск не трогаем
+		return nil
+	}
+	if err := writeFile(st.path, data); err != nil {
 		return err
 	}
-	return os.Rename(tmp, st.path)
+	st.saved = data
+	return nil
+}
+
+// writeFile заменяет файл целиком. Сначала дожидается, пока новые данные окажутся на диске: иначе после отключения
+// питания на месте файла мог бы остаться пустой.
+func writeFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(path)); err == nil { // запоминаем и саму замену; не все системы это умеют
+		dir.Sync()
+		dir.Close()
+	}
+	return nil
 }

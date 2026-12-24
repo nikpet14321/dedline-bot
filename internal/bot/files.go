@@ -655,8 +655,13 @@ func (b *Bot) startFiles(m *tgbotapi.Message) bool {
 	return true
 }
 
+const tooManyFiles = "Слишком много файлов подряд. Подожди немного и попробуй ещё раз."
+
 // sendFile присылает файл в личку. Возвращает, что ответить, если не вышло.
 func (b *Bot) sendFile(chatID int64, f storage.HomeworkFile) (problem string) {
+	if !b.filePace.allow(chatID, fileRate, time.Now()) {
+		return tooManyFiles
+	}
 	caption := fmt.Sprintf("<b>%s</b>\n%s\n\nПрислал(а) %s, %s", esc(f.Subject), esc(f.Title), esc(f.Author), f.At.In(b.cfg.Location).Format("02.01.2006"))
 	var msg tgbotapi.Chattable
 	if f.Photo {
@@ -679,7 +684,7 @@ func (b *Bot) sendFile(chatID int64, f storage.HomeworkFile) (problem string) {
 		case te.Code == http.StatusForbidden:
 			return "Я не могу написать тебе первым. Открой личку с ботом, нажми «Старт» и попробуй ещё раз."
 		case te.Code == http.StatusTooManyRequests:
-			return "Слишком много файлов подряд. Подожди немного и попробуй ещё раз."
+			return tooManyFiles
 		case te.Code == http.StatusBadRequest:
 			return "Telegram не отдаёт этот файл. Попроси того, кто его добавил, прислать ещё раз."
 		}

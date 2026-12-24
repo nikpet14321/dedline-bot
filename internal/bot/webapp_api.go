@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,8 +90,13 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	deadlines := []deadlineDTO{}
 	list := append(b.futureDeadlines(), b.personalDeadlines(u.ID)...)
 	sortDeadlines(list)
+	names := !slices.ContainsFunc(list, func(d *storage.Deadline) bool { return d.AddedBy != "" }) || b.showNames(u.ID)
 	for _, d := range list {
-		deadlines = append(deadlines, b.deadlineDTO(d, u.ID))
+		x := b.deadlineDTO(d, u.ID)
+		if !names { // кто добавил, видят только участники группы
+			x.AddedBy = ""
+		}
+		deadlines = append(deadlines, x)
 	}
 	lessons, weeks := b.scheduleData()
 	exams := []examDTO{}
@@ -373,10 +380,28 @@ func tgUser(u webapp.User) *tgbotapi.User {
 	return &tgbotapi.User{ID: u.ID, FirstName: u.FirstName, LastName: u.LastName, UserName: u.UserName}
 }
 
+// showNames — показывать ли в приложении, кто что добавил: имена видят только участники группы.
+// Если Telegram отвечает медленно, приложение открывается без имён, а не ждёт его.
+func (b *Bot) showNames(id int64) bool {
+	ok := make(chan bool, 1)
+	go func() { ok <- b.memberProblem(id) == "" }()
+	select {
+	case yes := <-ok:
+		return yes
+	case <-time.After(namesWait):
+		return false
+	}
+}
+
+const namesWait = 2 * time.Second
+
 // ---------- лента ----------
 
+// feedNameRe — где в сообщениях группы стоит имя: «(добавил(а) Аня)» в конце заголовка и строка «Прислал(а) Аня».
+var feedNameRe = regexp.MustCompile(`(?m) \((?:добавил|изменил|удалил)\(а\) .*\)$|\n*^Прислал\(а\) .*$`)
+
 func (b *Bot) apiFeed(_ context.Context, _ *http.Request, u webapp.User) (any, error) {
-	admin := b.isAdminID(u.ID)
+	admin, names := b.isAdminID(u.ID), b.showNames(u.ID)
 	items := []map[string]any{}
 	b.store.View(func(s *storage.State) {
 		for i := len(s.Feed) - 1; i >= 0; i-- {
@@ -384,7 +409,11 @@ func (b *Bot) apiFeed(_ context.Context, _ *http.Request, u webapp.User) (any, e
 			if f.Admin && !admin {
 				continue
 			}
-			items = append(items, map[string]any{"at": f.At.Unix(), "html": f.Text, "admin": f.Admin})
+			text := f.Text
+			if !names {
+				text = feedNameRe.ReplaceAllString(text, "")
+			}
+			items = append(items, map[string]any{"at": f.At.Unix(), "html": text, "admin": f.Admin})
 		}
 	})
 	return map[string]any{"items": items}, nil
@@ -815,7 +844,7 @@ func (b *Bot) apiOpenTicket(ctx context.Context, r *http.Request, u webapp.User)
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	msg, err := b.appSaid(in.Text, in.Photo, u.ID, false)
+	msg, err := appSaid(in.Text, in.Photo)
 	if err != nil {
 		return nil, err
 	}
@@ -826,29 +855,10 @@ func (b *Bot) apiOpenTicket(ctx context.Context, r *http.Request, u webapp.User)
 	return ownTicket(t, u.ID, err)
 }
 
-// appSaid собирает сообщение из приложения. Картинку загружает в последнюю очередь, когда понятно,
-// что сообщение примут.
-func (b *Bot) appSaid(text, photo string, user int64, owner bool) (said, error) {
-	msg := said{text: text}
+// appSaid собирает сообщение из приложения. Картинку загрузит uploadShot, когда понятно, что сообщение примут.
+func appSaid(text, photo string) (said, error) {
 	data, err := readPhoto(photo)
-	if err != nil || data == nil {
-		return msg, err
-	}
-	if _, err := (said{text, "…"}).check(false); err != nil {
-		return msg, err
-	}
-	if !owner {
-		if err := b.mustMember(user); err != nil {
-			return msg, err
-		}
-		many := false
-		b.store.View(func(s *storage.State) { many = b.tooMany(s, user) })
-		if many {
-			return msg, errTooManyMsgs
-		}
-	}
-	msg.photo, err = b.uploadPhoto(data)
-	return msg, err
+	return said{text: text, data: data}, err
 }
 
 func ownTicket(t *storage.Ticket, user int64, err error) (any, error) {
@@ -865,6 +875,13 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 	if err != nil {
 		return nil, apiErr{http.StatusBadRequest, "Непонятный номер обращения."}
 	}
+	t, err := b.ticket(id)
+	if err != nil || !owns(t, u.ID) && !b.isAdminID(u.ID) { // до чтения запроса: в нём может быть картинка
+		return nil, errNoTicket
+	}
+	if r.PathValue("do") != "reply" {
+		r.Body = http.MaxBytesReader(nil, r.Body, maxBody)
+	}
 	var in struct {
 		Text   string `json:"text"`
 		Status string `json:"status"`
@@ -874,13 +891,12 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	var t *storage.Ticket
 	switch r.PathValue("do") {
 	case "reply":
-		if t, err = b.ticket(id); err != nil || in.Owner && !b.isAdminID(u.ID) || !in.Owner && !owns(t, u.ID) {
+		if in.Owner && !b.isAdminID(u.ID) || !in.Owner && !owns(t, u.ID) {
 			return nil, errNoTicket
 		}
-		msg, err := b.appSaid(in.Text, in.Photo, u.ID, in.Owner)
+		msg, err := appSaid(in.Text, in.Photo)
 		if err != nil {
 			return nil, err
 		}
@@ -908,7 +924,7 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 		}
 		return ownerTicket(t, u.ID), nil
 	case "human":
-		t, err = b.callHuman(ctx, id, func(t *storage.Ticket) bool { return owns(t, u.ID) }, "автор просит позвать человека")
+		t, err = b.askHuman(ctx, id, u.ID)
 	case "status":
 		if t, err = b.setTicketStatus(id, u.ID, in.Status); err == nil && in.Owner {
 			return ownerTicket(t, u.ID), nil

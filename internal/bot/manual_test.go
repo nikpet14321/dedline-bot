@@ -186,7 +186,7 @@ func TestPersonalDeadlines(t *testing.T) {
 		if got := strings.Contains(b.deadlinesText(who), "секрет"); got != want {
 			t.Errorf("/deadlines для %d: %v", who, got)
 		}
-		if got := strings.Contains(b.manualScreen(who).text, "секрет"); got != want {
+		if got := strings.Contains(b.manualScreen(who, true).text, "секрет"); got != want {
 			t.Errorf("/manual для %d: %v", who, got)
 		}
 	}

@@ -13,8 +13,9 @@ import (
 func TestAnswer(t *testing.T) {
 	status, reply, auth, path := 200, "", "", ""
 	var got struct {
-		Model    string
-		Messages []Message
+		Model     string
+		Messages  []Message
+		MaxTokens int `json:"max_tokens"`
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, path = r.Header.Get("Authorization"), r.URL.Path
@@ -31,7 +32,7 @@ func TestAnswer(t *testing.T) {
 	}
 
 	reply = `{"choices":[{"message":{"content":"<think>хм\nхм</think>\n Ответ "}}]}`
-	if s, err := ask(srv.URL+"/v1/", "secret"); err != nil || s != "Ответ" || path != "/v1/chat/completions" || auth != "Bearer secret" || got.Model != "m1" || got.Messages[0].Content != "привет" {
+	if s, err := ask(srv.URL+"/v1/", "secret"); err != nil || s != "Ответ" || path != "/v1/chat/completions" || auth != "Bearer secret" || got.Model != "m1" || got.Messages[0].Content != "привет" || got.MaxTokens != maxTokens {
 		t.Errorf("%q %v %s %s %+v", s, err, path, auth, got)
 	}
 	if _, err := ask(srv.URL+"/v1/chat/completions", ""); err != nil || path != "/v1/chat/completions" || auth != "" {

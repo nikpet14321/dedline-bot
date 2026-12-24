@@ -30,7 +30,10 @@ const (
 type said struct {
 	text  string
 	photo string // file_id
+	data  []byte // картинка из приложения, которую ещё надо загрузить в Telegram
 }
+
+func (m said) hasPhoto() bool { return m.photo != "" || m.data != nil }
 
 // msgText — текст сообщения для человека; у скриншота без подписи он свой.
 func msgText(m storage.TicketMsg) string {
@@ -77,6 +80,16 @@ func readPhoto(encoded string) ([]byte, error) {
 	return nil, apiErr{http.StatusBadRequest, "Это не картинка. Подойдёт JPG или PNG."}
 }
 
+// uploadShot загружает картинку из приложения. Вызывать, когда ясно, что сообщение примут и оно учтено в лимите:
+// каждая загрузка проходит через чат владельца.
+func (b *Bot) uploadShot(m *said) (err error) {
+	if m.data != nil {
+		m.photo, err = b.uploadPhoto(m.data)
+		m.data = nil
+	}
+	return err
+}
+
 // uploadPhoto сохраняет картинку в Telegram и возвращает file_id. Другого способа, кроме как отправить её
 // в чат, нет: бот шлёт её владельцу без звука и сразу убирает, а настоящее сообщение придёт следом.
 func (b *Bot) uploadPhoto(data []byte) (string, error) {
@@ -120,6 +133,11 @@ func (b *Bot) apiTicketPhoto(ctx context.Context, r *http.Request, u webapp.User
 	if err != nil || i < 0 || i >= len(t.Msgs) || t.Msgs[i].Photo == "" {
 		return nil, apiErr{http.StatusNotFound, "Такой картинки нет."}
 	}
+	leave, err := b.heavy.enter(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	data, err := b.loadPhoto(ctx, t.Msgs[i].Photo)
 	if err != nil {
 		log.Printf("поддержка: скриншот не скачался: %v", err)

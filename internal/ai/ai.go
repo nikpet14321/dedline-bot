@@ -18,6 +18,8 @@ import (
 const (
 	timeout  = 45 * time.Second
 	maxReply = 1 << 20
+	// Больше столько модель писать не должна: каждый токен стоит денег. Запас нужен моделям, которые сначала рассуждают.
+	maxTokens = 4000
 )
 
 // Message — реплика: Role — system, user или assistant.
@@ -54,7 +56,7 @@ func isYandex(u *url.URL) bool {
 
 // Answer отправляет переписку и возвращает ответ модели.
 func (c *Client) Answer(ctx context.Context, msgs []Message) (string, error) {
-	body, err := json.Marshal(map[string]any{"model": c.model, "messages": msgs})
+	body, err := json.Marshal(map[string]any{"model": c.model, "messages": msgs, "max_tokens": maxTokens})
 	if err != nil {
 		return "", err
 	}
