@@ -121,12 +121,36 @@ type Ticket struct {
 	Deleted  bool        `json:"deleted,omitempty"`
 	Updated  time.Time   `json:"updated"`
 	Msgs     []TicketMsg `json:"msgs"`
+	Poll     *Poll       `json:"poll,omitempty"` // идею вынесли на голосование группы
+}
+
+// Poll — голосование группы за идею. Text видят все, имени автора в нём нет.
+type Poll struct {
+	Text   string  `json:"text"`
+	Votes  []int64 `json:"votes,omitempty"` // кто проголосовал
+	ChatID int64   `json:"chat_id,omitempty"`
+	MsgID  int     `json:"msg_id,omitempty"` // сообщение в группе; 0 — ещё не отправлено или номер неизвестен
 }
 
 type TicketMsg struct {
 	From string    `json:"from"` // user, ai или owner
 	Text string    `json:"text"` // обычный текст, не HTML
 	At   time.Time `json:"at"`
+	// Скриншот: file_id в Telegram. Текста вместе с ним может не быть.
+	Photo string `json:"photo,omitempty"`
+}
+
+// Settings — то, что владелец поменял в приложении. Пустое поле — берём значение из .env.
+type Settings struct {
+	Editors *[]Editor       `json:"editors,omitempty"`
+	Quiet   *[2]int         `json:"quiet,omitempty"` // минуты от полуночи: с какого и до какого; одинаковые — выключены
+	Muted   map[string]bool `json:"muted,omitempty"` // какие сообщения не слать в группу
+}
+
+// Editor — староста или зам.
+type Editor struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
@@ -209,6 +233,12 @@ type State struct {
 	TicketSeq  int            `json:"ticket_seq,omitempty"`
 	TicketNums map[string]int `json:"ticket_nums,omitempty"`
 
+	Settings Settings `json:"settings,omitzero"`
+	// О каких зачётах и экзаменах уже напомнили: "20261225|экзамен|Физика" → за сколько дней.
+	ExamSent map[string]int `json:"exam_sent,omitempty"`
+	// Сколько дедлайнов ИИ разобрал из обычного текста: "20261224|<ID>" → раз.
+	AIParsed map[string]int `json:"ai_parsed,omitempty"`
+
 	// Последние сообщения бота — для ленты в приложении.
 	Feed []FeedItem `json:"feed,omitempty"`
 	// Адрес приложения, на который сейчас настроена кнопка меню бота.
@@ -274,6 +304,12 @@ func (s *State) init() {
 	}
 	if s.Week.Errors == nil {
 		s.Week.Errors = map[string]int{}
+	}
+	if s.ExamSent == nil {
+		s.ExamSent = map[string]int{}
+	}
+	if s.AIParsed == nil {
+		s.AIParsed = map[string]int{}
 	}
 	if s.TicketNums == nil {
 		s.TicketNums = map[string]int{}

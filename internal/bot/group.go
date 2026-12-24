@@ -29,7 +29,7 @@ func (b *Bot) now() time.Time {
 // ---------- тихие часы ----------
 
 func (b *Bot) quietAt(t time.Time) bool {
-	from, to := b.cfg.QuietFrom, b.cfg.QuietTo
+	from, to := b.quietHours()
 	if from == to {
 		return false
 	}

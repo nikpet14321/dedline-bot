@@ -15,7 +15,7 @@ var files embed.FS
 // Скрипт Telegram грузится с telegram.org, всё остальное — только с нашего адреса.
 // Встраивать страницу в свои окна может только веб-версия Telegram.
 const csp = "default-src 'none'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; " +
+	"img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; " +
 	"frame-ancestors https://web.telegram.org"
 
 // Static отдаёт интерфейс приложения.

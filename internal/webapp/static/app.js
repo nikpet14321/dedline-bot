@@ -148,6 +148,8 @@ const ICONS = {
   look: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5',
   check: 'M5 12.5l4.5 4.5L19 7.5',
   search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13M20 20l-4.8-4.8',
+  up: 'M12 19V6M6 11.5L12 5.5l6 6',
+  photo: 'M4 6.5h16v12H4zM4 16l4.5-4.5 4 4 2.5-2.5 5 5M15.5 10.2v.1',
   left: 'M15 5l-7 7 7 7',
   right: 'M9 5l7 7-7 7',
 };
@@ -348,6 +350,7 @@ async function sync() {
 
 // ---------- общие куски ----------
 
+const isMuted = (kind) => (S.data.muted || []).includes(kind); // владелец выключил такие сообщения в группу
 const futureDeadlines = () => S.data.deadlines.filter((d) => d.time > now());
 const urgency = (d) => { const s = d.time - now(); return s <= 86400 ? 'u-hot' : s <= 3 * 86400 ? 'u-warm' : 'u-calm'; };
 
@@ -541,12 +544,21 @@ function deadlineSheet(d) {
     const at = d.time - r.sec, gone = s <= r.sec;
     return h('li' + (gone ? '.gone' : ''), h('span', 'За ' + { '7d': '7 дней', '3d': '3 дня', '1d': 'день', '3h': '3 часа', '1h': 'час' }[r.key]), h('span.num', gone ? 'прошло' : dm(keyOf(at)) + ', ' + clockOf(at)));
   });
+  const near = h('div'); // файлы по этому предмету: загружаются следом
+  if (d.course && d.course !== 'Своё') {
+    page('files?course=' + enc(d.course)).then(({ files }) => {
+      if (!files.length) return;
+      near.append(h('p.note.near', 'Файлы по предмету'), h('div.list.in', files.slice(0, 5).map(fileRow)),
+        files.length > 5 && h('button.btn.plain', { onclick: () => { closeSheet(); S.fileFilter = files[0].subject; go('files'); } }, 'Все файлы: ' + files.length) || '');
+    }).catch(() => {}); // без файлов карточка всё равно полезна
+  }
   openSheet(
     h('h2', { id: 'sheet-title' }, d.name),
     h('p.sub', [d.course, d.kindText, d.addedBy && 'добавил(а) ' + d.addedBy].filter(Boolean).join(' · ')),
     h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), fuse(d)),
     h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
-    h('p.note', d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : 'По этим отметкам бот напоминает в чате группы.', S.data.quiet && ' Ночью (' + S.data.quiet + ') — только за 3 часа и за час.'),
+    h('p.note', d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : isMuted('remind') ? 'Напоминания в чат группы сейчас выключены.' : 'По этим отметкам бот напоминает в чате группы.', (d.personal || !isMuted('remind')) && S.data.quiet && ' Ночью (' + S.data.quiet + ') — только за 3 часа и за час.'),
+    near,
     d.url && h('button.btn', { onclick: () => openLink(d.url) }, 'Открыть в СДО'),
     d.canEdit && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
     d.canEdit && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
@@ -580,11 +592,26 @@ function deadlineForm(d) {
     for (const b of e.currentTarget.parentElement.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
   } }, t)));
   say();
+  // Своими словами: ИИ заполняет поля ниже, человек проверяет и добавляет сам.
+  const said = !d && S.data.ai && h('div.said', h('label.field', h('span', 'Своими словами'), h('input', { name: 'said', maxlength: 500, placeholder: 'В пятницу реферат по физике', autocomplete: 'off', enterkeyhint: 'done',
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); said.querySelector('.btn').click(); } } })),
+    h('p.err', { role: 'alert' }),
+    h('button.btn.plain', { type: 'button', onclick: (e) => act(e.currentTarget, async () => {
+      const el = e.target.form.elements, text = el.said.value.trim();
+      if (!text) throw new Error('Напиши, что и когда сдать.');
+      const r = await api('deadlines/parse', { text });
+      date.value = r.date;
+      for (const k of ['name', 'course', 'clock']) el[k].value = r[k];
+      buzz('success');
+      toast('Заполнил. Проверь поля и нажми «Добавить».');
+    }) }, 'Заполнить поля'),
+    h('p.note', 'Текст разберёт ИИ, это внешний сервис.'));
   const quick = [['Завтра', 1], ['Через 3 дня', 3], ['Через неделю', 7]];
   openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
-    act(e.currentTarget.querySelector('.btn'), async () => {
+    f.delete('said');
+    act(e.currentTarget.querySelector('.btn[type=submit]'), async () => {
       const r = await api('deadlines' + (d ? '/' + d.n : ''), { ...Object.fromEntries(f), shared });
       closeSheet();
       if (r.noDM) toast('Добавлено, но напоминания не дойдут: открой личку с ботом и нажми «Старт».', 'warning');
@@ -592,10 +619,10 @@ function deadlineForm(d) {
       await refresh();
     });
   } },
-  h('h2', { id: 'sheet-title' }, d ? 'Изменить дедлайн' : 'Свой дедлайн'), note, who,
+  h('h2', { id: 'sheet-title' }, d ? 'Изменить дедлайн' : 'Свой дедлайн'), note, who, said,
   h('label.field', h('span', 'Что сделать'), h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Реферат по оптике', value: d && d.name, autocomplete: 'off' })),
-  h('label.field', h('span', 'Предмет, если нужен'), h('input', { name: 'course', maxlength: 40, list: 'courses', placeholder: 'Физика', value: d && d.course !== 'Своё' && d.course, autocomplete: 'off' })),
-  h('datalist', { id: 'courses' }, [...names].filter((n) => n.length <= 40).sort().map((n) => h('option', { value: n }))),
+  h('label.field', h('span', 'Предмет, если нужен'), h('input', { name: 'course', maxlength: 100, list: 'courses', placeholder: 'Физика', value: d && d.course !== 'Своё' && d.course, autocomplete: 'off' })),
+  h('datalist', { id: 'courses' }, [...names].filter((n) => n.length <= 100).sort().map((n) => h('option', { value: n }))),
   h('div.two', h('label.field', h('span', 'Дата'), date), h('label.field', h('span', 'Время'), h('input', { type: 'time', name: 'clock', required: true, value: d ? d.clock : '23:59' }))),
   h('div.quick', quick.map(([t, n]) => h('button', { type: 'button', onclick: () => { date.value = iso(addDays(k, n)); buzz(); } }, t))),
   h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, d ? 'Сохранить' : 'Добавить')));
@@ -605,6 +632,10 @@ function deadlineForm(d) {
 
 const sizeText = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1).replace('.0', '').replace('.', ',') + ' МБ' : (n && Math.max(1, Math.round(n / 1024))) + ' КБ');
 const fileInfo = (f) => [f.author, stamp(f.at).replace(/^(\d.*) в .*$/, '$1'), f.size && sizeText(f.size)].filter(Boolean).join(' · ');
+
+const fileRow = (f) => h('button.row.file', { onclick: () => fileSheet(f) }, icon('files', 24), h('span', f.title, h('small', fileInfo(f))));
+// Списки файлов запоминаются по запросу: весь и отдельно по предметам.
+const forgetFiles = () => { for (const k of Object.keys(S.pages)) if (k.startsWith('files')) delete S.pages[k]; };
 
 async function viewFiles() {
   const { member, files, used, limit } = await page('files');
@@ -619,8 +650,7 @@ async function viewFiles() {
     subjects.length > 1 && h('div.chips', chip('all', 'Все'), subjects.map((s) => chip(s, s))),
     subjects.filter((s) => S.fileFilter === 'all' || s === S.fileFilter).map((s) => {
       const own = files.filter((f) => f.subject === s);
-      return h('div.group', h('h2', s, h('span.num', String(own.length))), h('div.list', own.map((f) =>
-        h('button.row.file', { onclick: () => fileSheet(f) }, icon('files', 24), h('span', f.title, h('small', fileInfo(f)))))));
+      return h('div.group', h('h2', s, h('span.num', String(own.length))), h('div.list', own.map(fileRow)));
     }),
   ];
 }
@@ -650,7 +680,7 @@ function confirmDropFile(f) {
   openSheet(h('h2', { id: 'sheet-title' }, 'Удалить файл?'), h('p.sub', '«' + f.title + '». Группа больше не сможет его скачать.'), h('p.err', { role: 'alert' }),
     h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
       await api('files/' + f.id + '/delete', {});
-      delete S.pages.files;
+      forgetFiles();
       closeSheet(); toast('Файл удалён', 'success'); await render();
     }) }, 'Удалить'),
     h('button.btn.plain', { onclick: closeSheet }, 'Оставить'));
@@ -667,6 +697,7 @@ function viewExam() {
     groups.size ? [...groups].map(([k, es]) => h('div.group', h('h2', cap(dayName(k)), h('span', rel(k))), h('div.list', es.map((e) =>
       h('div.exam' + (e.typeName === 'консультация' ? '.consult' : ''), h('div.kind', cap(e.typeName) + ' в ', h('span.num', e.clock)), h('h3', e.title), lessonMeta(e) && h('p', lessonMeta(e)))))))
       : empty('Зачётов и экзаменов пока нет', 'Они появятся, когда их поставят в расписание.'),
+    groups.size > 0 && !isMuted('exams') && h('p.empty', 'Бот напомнит в чате группы за 7 дней, 3 дня и накануне.'),
   ];
 }
 
@@ -689,6 +720,7 @@ const PAGES = {
   courses: ['Курсы СДО', 'Задания, файлы и тесты', pageCourses],
   bell: ['Уведомления СДО', 'То, что в колокольчике', pageBell],
   report: ['Отчёт за неделю', 'Счётчики с прошлого отчёта', pageReport],
+  settings: ['Настройки бота', 'Староста и зам, тихие часы, сообщения', pageSettings],
   status: ['Состояние бота', 'Проверки, ошибки, копии', pageStatus],
   access: ['Доступ к СДО', 'Cookie и автоперезаход', pageAccess],
 };
@@ -702,7 +734,7 @@ function viewMore() {
     h('header.head', h('h1', 'Ещё')),
     h('div.list', ['search', 'look', 'feed', 'own', 'about'].map(pageRow)),
     h('section', h('h2.title.bar', 'Обратная связь', num(S.data.unread)), h('div.list', ['support', 'ideas'].map(pageRow))),
-    u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['inbox', 'grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
+    u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['inbox', 'settings', 'grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
       actionRow('Закрепить список в группе', 'Отправит новое сообщение и закрепит его', 'pin'))),
@@ -806,8 +838,9 @@ function pageOwn() {
 }
 
 function pageAbout() {
-  const q = S.data.quiet;
-  return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар на сегодня и завтра.\n\nО каждом дедлайне он напоминает пять раз: за 7 дней, 3 дня, день, 3 часа и час. Полоска под дедлайном показывает, какие из этих отметок уже прошли.'
+  const q = S.data.quiet, all = !(S.data.muted || []).length;
+  return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар на сегодня и завтра.\n\nО каждом дедлайне он напоминает пять раз: за 7 дней, 3 дня, день, 3 часа и час. Полоска под дедлайном показывает, какие из этих отметок уже прошли. О зачётах и экзаменах – за 7 дней, 3 дня и накануне.'
+    + (all ? '' : '\n\nЧасть сообщений в группу владелец бота выключил.')
     + (q ? '\n\nС ' + q.replace('–', ' до ') + ' бот молчит. Исключение — напоминания за 3 часа и за час.' : '')),
   h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/files', 'домашка в PDF'], ['/chatid, /myid', 'номера для настройки']]
     .map(([a, b]) => h('div.row', h('span', a), h('span.v', b)))))];
@@ -852,6 +885,55 @@ async function pageStatus() {
   const { groups } = await page('status');
   return [groups.map((g) => h('div.group', h('h2', g.title), h('div.list', g.rows.map((r) => h('div.row' + (r.value.length > 34 ? '.stack' : ''), h('span', r.label), h('span.v.num' + (r.tone ? '.' + r.tone : ''), r.value)))))),
     h('section', h('button.btn.plain', { onclick: () => { S.pages = {}; render(); } }, 'Обновить'))];
+}
+
+async function pageSettings() {
+  const d = await page('settings');
+  // save меняет что-то одно: сервер присылает все настройки заново.
+  const save = async (body) => {
+    try { S.pages.settings = await api('settings', body); } catch (e) { toast(e.message, 'error'); await render(); return false; }
+    buzz();
+    await refresh();
+    return true;
+  };
+  const toggle = (title, text, on, body) => h('button.row', { role: 'switch', 'aria-checked': String(on), onclick: async (e) => {
+    const b = e.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    b.setAttribute('aria-checked', String(!on));
+    await save(body);
+    b.disabled = false;
+  } }, h('span', title, h('small', text)), h('span.switch'));
+  const time = (name, value) => h('input', { type: 'time', name, required: true, value, 'aria-label': name === 'from' ? 'Начало тихих часов' : 'Конец тихих часов' });
+  const hours = h('form.hours', { onsubmit: (e) => {
+    e.preventDefault();
+    const f = e.currentTarget.elements;
+    act(e.currentTarget.querySelector('.btn'), async () => { if (await save({ quiet: f.from.value + '-' + f.to.value })) toast('Тихие часы сохранены', 'success'); });
+  } }, h('div.two.even', h('label.field', h('span', 'Не писать с'), time('from', d.from)), h('label.field', h('span', 'до'), time('to', d.to))), h('button.btn.plain', { type: 'submit' }, 'Сохранить время'));
+  const person = (p) => h('button.row', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, p.name || 'Без имени'), h('p.sub', 'Может добавлять файлы и общие дедлайны.'),
+    h('p.note', 'Telegram ID: ' + p.id), h('p.err', { role: 'alert' }),
+    h('button.btn.danger', { onclick: (e) => act(e.currentTarget, async () => { if (await save({ drop: p.id })) { closeSheet(); toast('Права убраны', 'success'); } }) }, 'Убрать права'),
+    h('button.btn.plain', { onclick: closeSheet }, 'Оставить')) }, h('span', p.name || 'Нет в чате группы', h('small', 'ID ' + p.id)), icon('right', 18));
+  const add = () => openSheet(h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    const box = e.currentTarget.elements.id;
+    act(e.currentTarget.querySelector('.btn'), async () => {
+      S.pages.settings = await api('settings', { add: box.value });
+      closeSheet(); toast('Права выданы', 'success'); await refresh();
+    });
+  } }, h('h2', { id: 'sheet-title' }, 'Староста или зам'), h('p.sub', 'Сможет добавлять домашку и общие дедлайны.'),
+  d.suggest.length > 0 && [h('p.note', 'Админы группы:'), h('div.quick', d.suggest.map((p) => h('button', { type: 'button', onclick: (e) => { e.currentTarget.form.elements.id.value = p.id; buzz(); } }, p.name || String(p.id))))],
+  h('label.field', h('span', 'Telegram ID'), h('input', { name: 'id', required: true, inputmode: 'numeric', autocomplete: 'off', placeholder: '123456789' })),
+  h('p.note', 'Человек узнаёт свой ID командой /myid у бота или внизу вкладки «Ещё».'), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Выдать права')));
+  return [
+    h('section', h('h2.title.bar', 'Староста и зам'), h('div.list', d.editors.map(person), h('button.row', { onclick: add }, h('span.link', 'Добавить человека')))),
+    h('section', h('h2.title.bar', 'Тихие часы'), h('div.list', toggle('Не писать ночью', 'Срочные напоминания, за 3 часа и за час, придут всё равно', d.quietOn, { quiet: d.quietOn ? 'off' : '23:00-08:00' }), d.quietOn && hours)),
+    h('section', h('h2.title.bar', 'Что писать в группу'), h('div.list', d.kinds.map((k) => toggle(k.title, k.text, k.on, { kinds: { [k.id]: !k.on } })))),
+    h('section', d.changed && h('button.btn.plain', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, 'Вернуть настройки из .env?'), h('p.sub', 'Всё, что ты поменял на этом экране, сбросится.'), h('p.err', { role: 'alert' }),
+      h('button.btn', { onclick: (e) => act(e.currentTarget, async () => { if (await save({ reset: true })) { closeSheet(); toast('Настройки сброшены', 'success'); } }) }, 'Вернуть'),
+      h('button.btn.plain', { onclick: closeSheet }, 'Оставить как есть')) }, 'Вернуть как в .env'),
+    h('p.empty', 'Действует сразу, перезапускать бота не нужно.')),
+  ];
 }
 
 function pageAccess() {
@@ -916,24 +998,98 @@ function pageLook() {
 // ---------- поддержка и предложка ----------
 
 const IDEA = { new: 'на рассмотрении', plan: 'в планах', done: 'сделано', no: 'отклонено' };
+const votes = (n) => count(n, 'голос', 'голоса', 'голосов');
+const msgLine = (m) => m.text || 'Скриншот';
 const ticketName = (t) => (t.kind === 'idea' ? 'Идея №' : 'Вопрос №') + t.num;
 const ticketState = (t, owner) => ticketStage(t, owner) + (t.deleted ? ' · удалено автором' : '');
-const ticketStage = (t, owner) => (t.kind === 'idea' ? IDEA[t.status] : t.status === 'closed' ? 'закрыт' : t.wait ? (owner ? 'ждёт ответа' : 'ждёт владельца') : t.msgs[t.msgs.length - 1].from === 'user' ? 'ИИ думает…' : owner ? 'отвечено' : 'есть ответ');
+const ticketStage = (t, owner) => (t.kind === 'idea' ? IDEA[t.status] + (t.poll ? ' · ' + votes(t.votes || 0) : '') : t.status === 'closed' ? 'закрыт' : t.wait ? (owner ? 'ждёт ответа' : 'ждёт владельца') : t.msgs[t.msgs.length - 1].from === 'user' ? 'ИИ думает…' : owner ? 'отвечено' : 'есть ответ');
 // Длинная переписка открывается с конца.
 const openTicket = (t, owner) => openSub('ticket', { title: ticketName(t), id: t.id, owner }).then(() => scrollTo(0, document.body.scrollHeight));
 const num = (n) => n > 0 && h('span.num.cnt', { 'aria-label': 'новых: ' + n }, String(n));
 
 const ticketRow = (t, owner) => h('button.row', { onclick: () => openTicket(t, owner) },
-  h('span', h('span.two-lines', t.msgs[0].text), h('small', [owner && (t.author || 'аноним'), cap(ticketState(t, owner)), stamp(t.updated)].filter(Boolean).join(' · '))),
+  h('span', h('span.two-lines', msgLine(t.msgs[0])), h('small', [owner && (t.author || 'аноним'), cap(ticketState(t, owner)), stamp(t.updated)].filter(Boolean).join(' · '))),
   (owner ? t.wait : t.unread) && h('span.dot', { role: 'img', 'aria-label': owner ? 'ждёт ответа' : 'новый ответ' }), icon('right', 18));
 
-async function ticketsPage(kind, button, none) {
+// ---------- скриншоты ----------
+
+// Уменьшаем на телефоне: так быстрее отправляется, а текст на снимке ещё читается.
+const SHOT_SIDE = 1600;
+async function shrink(file) {
+  let pic;
+  try { pic = await createImageBitmap(file); } catch { throw new Error('Не получилось открыть картинку. Подойдёт JPG или PNG.'); }
+  const k = Math.min(1, SHOT_SIDE / Math.max(pic.width, pic.height)), c = h('canvas', { width: Math.round(pic.width * k), height: Math.round(pic.height * k) });
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; // у прозрачных PNG
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(pic, 0, 0, c.width, c.height);
+  pic.close();
+  return c.toDataURL('image/jpeg', 0.85);
+}
+
+// shotPicker — кнопка «Приложить скриншот» с предпросмотром. base64() — выбранная картинка для запроса.
+function shotPicker() {
+  let data = '';
+  const box = h('div.pick'), err = h('p.err', { role: 'alert' });
+  const file = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async () => {
+    const f = file.files[0];
+    file.value = '';
+    if (!f) return;
+    err.textContent = '';
+    try { data = await shrink(f); } catch (e) { err.textContent = e.message; }
+    draw();
+  } });
+  const clear = () => { data = ''; draw(); };
+  const draw = () => box.replaceChildren(...(data ? [h('img', { src: data, alt: 'Выбранный скриншот' }), h('button', { type: 'button', onclick: clear }, 'Убрать')]
+    : [h('button', { type: 'button', onclick: () => file.click() }, icon('photo', 20), 'Приложить скриншот')]));
+  draw();
+  return { el: h('div', box, file, err), base64: () => data.slice(data.indexOf(',') + 1), clear, set: (d) => { data = d; draw(); }, get: () => data };
+}
+
+// Картинки из переписки: загружаются по одной с подписью Telegram, поэтому обычная ссылка в <img> не подойдёт.
+const shots = new Map();
+function loadShot(id, i) {
+  const key = id + '/' + i;
+  if (!shots.has(key)) {
+    shots.set(key, fetch('api/tickets/' + id + '/photo/' + i, { headers: { Authorization: 'tma ' + initData } }).then(async (r) => {
+      if (!r.ok) throw new Error();
+      return URL.createObjectURL(await r.blob());
+    }));
+    shots.get(key).then((url) => shots.set(key, url), () => shots.delete(key));
+  }
+  return shots.get(key);
+}
+function shot(id, i) {
+  const img = h('img', { alt: 'Скриншот' }), got = loadShot(id, i);
+  const el = h('button.shot', { 'aria-label': 'Открыть скриншот', onclick: () => img.src && openSheet(h('h2', { id: 'sheet-title' }, 'Скриншот'), h('img.full', { src: img.src, alt: 'Скриншот' })) }, img);
+  if (typeof got === 'string') img.src = got; // уже загружали: без мигания
+  else got.then((url) => { img.src = url; }, () => el.replaceChildren('Скриншот не загрузился'));
+  return el;
+}
+
+async function ticketsPage(kind, button, none, middle) {
   const { mine } = await page('tickets'), list = mine.filter((t) => t.kind === kind);
-  return [h('button.btn', { onclick: () => askSheet(kind) }, button),
+  return [h('button.btn', { onclick: () => askSheet(kind) }, button), middle,
     list.length ? h('section', h('h2.title.bar', kind === 'idea' ? 'Твои идеи' : 'Твои вопросы'), h('div.list', list.map((t) => ticketRow(t)))) : empty(...none)];
 }
 function pageSupport() { return ticketsPage('support', 'Задать вопрос', ['Вопросов пока нет', 'Если в боте что-то непонятно или сломалось, напиши сюда.']); }
-function pageIdeas() { return ticketsPage('idea', 'Предложить идею', ['Идей пока нет', 'Расскажи, чего не хватает. Идею прочитает только владелец бота.']); }
+async function pageIdeas() {
+  let list = [];
+  try { list = (await page('polls')).polls; } catch {} // голосуют только участники группы, остальным раздел не показываем
+  return ticketsPage('idea', 'Предложить идею', ['Своих идей пока нет', 'Расскажи, чего не хватает. Прочитает владелец бота.'],
+    list.length > 0 && h('section', h('h2.title.bar', 'Голосование группы'), h('div.list', list.map(pollRow))));
+}
+const pollRow = (p) => h('div.row.poll', h('span', p.text, p.status === 'plan' && h('small', 'Уже в планах')),
+  h('button.vote', { 'aria-pressed': String(!!p.voted), 'aria-label': (p.voted ? 'Снять голос' : 'Поддержать') + ', ' + votes(p.votes), onclick: async (e) => {
+    const b = e.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    try {
+      Object.assign(p, await api('polls/' + p.id + '/vote', {}));
+      buzz();
+      b.closest('.poll').replaceWith(pollRow(p)); // порядок не меняем, чтобы строка не убежала из-под пальца
+    } catch (err) { toast(err.message, 'error'); b.disabled = false; }
+  } }, icon('up', 18), h('span.num', String(p.votes))));
 
 async function pageInbox() {
   const { all } = await page('tickets'), wait = all.filter((t) => t.wait), rest = all.filter((t) => !t.wait && !t.archived), old = all.filter((t) => t.archived).length;
@@ -949,7 +1105,7 @@ async function pageArchive() {
   return list.length ? byKind(list) : empty('Архив пуст', 'Сюда попадают обращения, которые ты убрал сам или удалили авторы.');
 }
 
-const textArea = (label, placeholder, max) => h('label.field', h('span', label), h('textarea', { name: 'text', required: true, rows: 4, maxlength: max, placeholder }));
+const textArea = (label, placeholder, max) => h('label.field', h('span', label), h('textarea', { name: 'text', rows: 4, maxlength: max, placeholder }));
 
 async function askSheet(kind) {
   let info;
@@ -958,11 +1114,12 @@ async function askSheet(kind) {
   let anon = false;
   const who = h('small'), say = () => { who.textContent = anon ? 'Имя не покажем, но ответ до тебя дойдёт' : 'Владелец увидит твоё имя'; };
   say();
+  const pick = shotPicker();
   openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
     const f = e.currentTarget;
     act(f.querySelector('.btn'), async () => {
-      const t = await api('tickets', { kind, anon, text: f.elements.text.value });
+      const t = await api('tickets', { kind, anon, text: f.elements.text.value, photo: pick.base64() });
       closeSheet();
       delete S.pages.tickets;
       if (idea) { toast('Идея отправлена, спасибо!', 'success'); await render(); return; }
@@ -971,10 +1128,10 @@ async function askSheet(kind) {
     });
   } },
   h('h2', { id: 'sheet-title' }, idea ? 'Предложить идею' : 'Вопрос о боте'),
-  h('p.sub', idea ? 'Прочитает только владелец бота.' : info.ai ? 'Сначала ответит ИИ: текст вопроса уйдёт внешнему сервису, без имени. Не поможет – позовёшь владельца бота. Переписку он видит.' : 'Ответит владелец бота.'),
-  textArea(idea ? 'Что добавить или изменить' : 'Что случилось или непонятно', idea ? 'Например, напоминание перед первой парой' : 'Например, не приходят напоминания', info.maxText),
+  h('p.sub', idea ? 'Прочитает только владелец бота. Удачную идею он может вынести на голосование группы, без твоего имени.' : info.ai ? 'Сначала ответит ИИ: текст вопроса уйдёт внешнему сервису, без имени. Не поможет – позовёшь владельца бота. Переписку он видит.' : 'Ответит владелец бота.'),
+  textArea(idea ? 'Что добавить или изменить' : 'Что случилось или непонятно', idea ? 'Например, напоминание перед первой парой' : 'Например, не приходят напоминания', info.maxText), pick.el,
   idea && h('div.list.in', h('button.row', { type: 'button', role: 'switch', 'aria-checked': 'false', onclick: (e) => { anon = !anon; e.currentTarget.setAttribute('aria-checked', String(anon)); say(); buzz(); } }, h('span', 'Анонимно', who), h('span.switch'))),
-  !idea && h('p.note', 'Пароли и cookie сюда не пиши.'),
+  !idea && h('p.note', (info.ai ? 'Скриншоты ИИ не видит, вопрос с ними сразу уйдёт владельцу. ' : '') + 'Пароли и cookie сюда не пиши.'),
   h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Отправить')));
 }
 
@@ -988,7 +1145,7 @@ async function pageTicket() {
   // send отправляет действие и сразу показывает результат, не дожидаясь следующей проверки.
   const send = (path, body = {}) => async () => {
     const r = await api('tickets/' + id + '/' + path, { ...body, owner }), was = S.pages.tickets || info;
-    const put = (list) => list.map((x) => (x.id === id ? { ...x, ...r, wait: r.wait, status: r.status, archived: r.archived, unread: false } : x));
+    const put = (list) => list.map((x) => (x.id === id ? { ...x, ...r, wait: r.wait, status: r.status, archived: r.archived, poll: r.poll, votes: r.votes, unread: false } : x));
     setTickets({ ...was, rev: '', mine: put(was.mine), all: put(was.all) }); // без версии: следующая проверка возьмёт всё заново
     if (r.noDM) toast('Ответ сохранён. В личку не дошёл, автор увидит его в приложении.', 'warning');
     else buzz('success');
@@ -1005,14 +1162,22 @@ async function pageTicket() {
     }) }, 'Удалить'),
     h('button.btn.plain', { onclick: closeSheet }, 'Оставить'));
   const button = (text, path, body) => h('button.btn.plain', { onclick: (e) => act(e.currentTarget, send(path, body)) }, text);
+  // Группа видит только то, что здесь написано: лишнее можно убрать.
+  const publish = (t) => openSheet(h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    const text = e.currentTarget.elements.text.value;
+    act(e.currentTarget.querySelector('.btn'), async () => { await send('publish', { text })(); delete S.pages.polls; closeSheet(); toast('Опубликовано', 'success'); });
+  } }, h('h2', { id: 'sheet-title' }, 'Вынести на голосование'), h('p.sub', 'Бот напишет в группу. Имени автора там не будет, но проверь, что его не выдаёт сам текст.'),
+  h('label.field', h('span', 'Что увидит группа'), h('textarea', { name: 'text', required: true, rows: 5, maxlength: 600 }, t.msgs[0].text)), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Опубликовать')));
+  const pick = shotPicker();
   const form = h('form.talk-form', { onsubmit: (e) => {
     e.preventDefault();
-    const box = form.elements.text, text = box.value;
+    const box = form.elements.text, text = box.value, photo = pick.base64(), was = pick.get();
     act(form.querySelector('.btn'), async () => {
-      box.value = '';
-      try { await send('reply', { text })(); } catch (err) { box.value ||= text; throw err; }
+      box.value = ''; pick.clear();
+      try { await send('reply', { text, photo })(); } catch (err) { box.value ||= text; if (was) pick.set(was); throw err; }
     });
-  } }, textArea(owner ? 'Ответ автору' : 'Написать ещё', '', info.maxText), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Отправить'));
+  } }, textArea(owner ? 'Ответ автору' : 'Написать ещё', '', info.maxText), pick.el, h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Отправить'));
 
   // draw меняет только переписку и кнопки: поле с недописанным текстом и клавиатура остаются как были.
   const draw = arg.draw = () => {
@@ -1030,7 +1195,7 @@ async function pageTicket() {
     const y = form.isConnected ? form.getBoundingClientRect().top : Infinity;
     top.replaceChildren(...[
       h('p.note.bar', { role: 'status' }, cap(ticketState(t, owner))),
-      h('div.talk', t.msgs.map((m) => h('article.msg' + (m.from === own ? '.own' : ''), h('small', WHO[m.from] + ' · ' + stamp(m.at)), h('p', m.text)))),
+      h('div.talk', t.msgs.map((m, i) => h('article.msg' + (m.from === own ? '.own' : ''), h('small', WHO[m.from] + ' · ' + stamp(m.at)), m.photo && shot(id, i), m.text && h('p', m.text)))),
       !owner && open && last.from === 'ai' && !t.human && h('p.note.bar', 'ИИ может ошибаться. Если не помогло, позови владельца бота.'),
       owner && t.kind === 'idea' && h('div.seg', [['plan', 'В планы'], ['done', 'Сделано'], ['no', 'Отклонить']].map(([s, x]) =>
         h('button', { 'aria-pressed': String(t.status === s), onclick: (e) => act(e.currentTarget, send('status', { status: s })) }, x))),
@@ -1038,6 +1203,9 @@ async function pageTicket() {
     bottom.replaceChildren(...[
       open && !owner && !t.wait && info.ai && !t.human && button('Позвать человека', 'human'),
       open && button(owner ? 'Закрыть вопрос' : 'Помогло, закрыть', 'status', { status: 'closed' }),
+      owner && t.kind === 'idea' && !t.deleted && (t.poll
+        ? h('button.btn.plain', { onclick: (e) => act(e.currentTarget, async () => { await send('unpublish')(); delete S.pages.polls; }) }, 'Закончить голосование')
+        : h('button.btn.plain', { onclick: () => publish(t) }, 'Вынести на голосование')),
       owner && h('button.btn.plain', { onclick: (e) => act(e.currentTarget, t.archived ? shelve('restore', 'Вернул из архива') : shelve('archive', 'Убрал в архив')) }, t.archived ? 'Вернуть из архива' : 'В архив'),
       !owner && h('button.btn.danger', { onclick: confirmDelete }, t.kind === 'idea' ? 'Удалить идею' : 'Удалить вопрос'),
     ].filter(Boolean));
@@ -1093,7 +1261,7 @@ function closeSheet() { const s = $('#sheet'); if (s.open) s.close(); pullReset(
 // act блокирует кнопку на время действия и показывает ошибку рядом с ней.
 async function act(button, fn) {
   if (button.disabled) return;
-  const err = button.parentElement.querySelector('.err'), text = button.textContent;
+  const err = button.parentElement.querySelector(':scope > .err'), text = button.textContent;
   button.disabled = true;
   button.textContent = 'Подожди…';
   if (err) err.textContent = '';
@@ -1142,12 +1310,13 @@ async function show(y = 0) {
 function go(tab) {
   buzz();
   if (tab === 'week' && S.tab === 'week' && !S.sub) { group.day = today(); group.mode = 'day'; }
-  if (tab === 'files') delete S.pages.files; // могли добавить новые
+  if (tab === 'files') forgetFiles(); // могли добавить новые
   S.tab = tab; S.sub = null; S.arg = null; S.stack = [];
   show();
 }
 function openSub(id, arg = null) {
   if (['support', 'ideas', 'inbox', 'archive'].includes(id)) delete S.pages.tickets; // могли ответить
+  if (id === 'ideas') delete S.pages.polls; // могли проголосовать в группе
   S.stack.push({ sub: S.sub, arg: S.arg, y: scrollY });
   S.sub = id; S.arg = arg;
   liveAt = 0;
@@ -1398,7 +1567,7 @@ setInterval(() => tick(), 30e3);
 setInterval(live, 3e3);
 document.addEventListener('visibilitychange', () => {
   // Вернулись из чата с ботом: возможно, только что прислали файл.
-  if (!document.hidden && S.data && S.tab === 'files' && !S.sub && !$('#sheet').open) { delete S.pages.files; render(); }
+  if (!document.hidden && S.data && S.tab === 'files' && !S.sub && !$('#sheet').open) { forgetFiles(); render(); }
   tick(60e3);
   liveAt = 0;
   live();

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,12 +60,7 @@ func (b *Bot) isEditorID(id int64) bool {
 	if b.isAdminID(id) {
 		return true
 	}
-	for _, e := range b.cfg.Editors {
-		if e == id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(b.editors(), func(e storage.Editor) bool { return e.ID == id })
 }
 
 var weekdayByName = map[string]time.Weekday{
@@ -214,6 +210,10 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 		return
 	}
 	when, course, name, err := parseAdd(args, b.now(), b.cfg.Location)
+	if err != nil && !shared && b.aiOn() && whenRe.MatchString(args) {
+		b.takeFreeText(ctx, m, args)
+		return
+	}
 	if err != nil {
 		b.reply(m, "❌ "+esc(err.Error())+"\n\n"+addHelp)
 		return
@@ -223,22 +223,27 @@ func (b *Bot) cmdAdd(ctx context.Context, m *tgbotapi.Message) {
 		b.reply(m, "❌ "+esc(capitalize(err.Error()))+".")
 		return
 	}
-	line, n := deadlineLine(&d, b.cfg.Location, b.now()), -d.ID
-	text := fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню всей группе вместе с остальными.", n, line)
-	var share []tgbotapi.InlineKeyboardButton
-	if !shared {
-		text = fmt.Sprintf("✅ Добавил личный дедлайн №%d:\n%s\n\nЕго видишь только ты. Напомню здесь, в личке.", n, line)
-		if b.isEditorID(m.From.ID) {
-			share = row(btn("👥 Сделать общим для группы", fmt.Sprintf("sh:%d", n)))
-		}
-	}
-	b.replyKB(m, text, keyboard(share, row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl"))))
+	b.replyScreen(m, b.addedScreen(&d, m.From.ID))
 	if shared {
 		if !b.seenByGroup(m) { // в группе ответ на /add и так всем виден
 			b.announceManual(ctx, &d)
 		}
 		b.updatePinned(ctx)
 	}
+}
+
+// addedScreen — ответ тому, кто добавил свой дедлайн.
+func (b *Bot) addedScreen(d *storage.Deadline, who int64) screen {
+	line, n := deadlineLine(d, b.cfg.Location, b.now()), -d.ID
+	text := fmt.Sprintf("✅ Добавил дедлайн №%d:\n%s\n\nНапомню всей группе вместе с остальными.", n, line)
+	var share []tgbotapi.InlineKeyboardButton
+	if d.Kind == personalKind {
+		text = fmt.Sprintf("✅ Добавил личный дедлайн №%d:\n%s\n\nЕго видишь только ты. Напомню здесь, в личке.", n, line)
+		if b.isEditorID(who) {
+			share = row(btn("👥 Сделать общим для группы", fmt.Sprintf("sh:%d", n)))
+		}
+	}
+	return screen{text, keyboard(share, row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl")))}
 }
 
 // saveManual записывает свой дедлайн в состояние и возвращает его копию. Права проверяет тот, кто вызвал.

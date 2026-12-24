@@ -3,6 +3,7 @@ package bot
 // /exams — зачёты, экзамены, консультации и курсовые из расписания и отсчёт до сессии.
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -113,19 +114,7 @@ func (b *Bot) examsText() string {
 			}
 			fmt.Fprintf(&sb, "\n📌 <b>%s</b> · %s\n", capitalize(dayTitle(o.Start)), when)
 		}
-		t, title := splitType(o.Lesson)
-		fmt.Fprintf(&sb, "%s %s · <b>%s</b> — %s", t.emoji, o.Start.Format("15:04"), capitalize(t.name), esc(title))
-		var extra []string
-		if o.Lesson.Location != "" {
-			extra = append(extra, "📍 "+esc(o.Lesson.Location))
-		}
-		if o.Lesson.Teacher != "" {
-			extra = append(extra, "👤 "+esc(o.Lesson.Teacher))
-		}
-		if len(extra) > 0 {
-			sb.WriteString("\n   " + strings.Join(extra, " · "))
-		}
-		sb.WriteString("\n")
+		sb.WriteString(controlLine(o.Lesson, o.Start) + "\n")
 	}
 	return sb.String()
 }
@@ -135,4 +124,101 @@ func (b *Bot) examsScreen() screen {
 		row(btn("🔄 Обновить", "ex"), btn("📋 Дедлайны", "dl")),
 		row(btn("📅 Неделя", "w:this"), btn("☰ Меню", "menu")),
 	)}
+}
+
+// ---------- напоминания ----------
+
+// За сколько дней напоминать о зачётах и экзаменах. О консультациях — только накануне.
+var examMarks = []int{7, 3, 1}
+
+const examRemindHour = 9 // раньше не пишем, даже если тихие часы выключены
+
+// examMark — какое напоминание пора отправить, если осталось days дней. 0 — ещё рано.
+func examMark(days int, kind string) (mark int) {
+	for _, m := range examMarks {
+		if days <= m && (kind != "консультация" || m == 1) {
+			mark = m
+		}
+	}
+	return mark
+}
+
+// remindExams пишет в группу о приближающихся зачётах и экзаменах: одним сообщением обо всех сразу.
+func (b *Bot) remindExams(ctx context.Context) {
+	now, loc := b.now(), b.cfg.Location
+	if b.quietNow() || now.Hour() < examRemindHour {
+		return
+	}
+	lessons, _ := b.scheduleData()
+	today := startOfDay(now)
+	var due []block
+	b.store.Update(func(s *storage.State) {
+		for key := range s.ExamSent { // прошедшее больше не нужно
+			if day, _, _ := strings.Cut(key, "|"); day < today.Format(dateKey) {
+				delete(s.ExamSent, key)
+			}
+		}
+		// Две пары подряд — это один экзамен, поэтому берём уже склеенные.
+		fresh := map[string]int{}
+		for _, bl := range buildBlocks(upcomingControls(lessons, now, loc, examMarks[0]+1)) {
+			if !bl.start.After(now) {
+				continue
+			}
+			var pending []storage.Lesson
+			for _, l := range bl.lessons {
+				t, title := splitType(l)
+				mark := examMark(int(startOfDay(bl.start).Sub(today).Hours()/24+0.5), t.name)
+				key := bl.start.Format(dateKey) + "|" + t.name + "|" + title
+				if sent := s.ExamSent[key]; mark == 0 || sent != 0 && sent <= mark {
+					continue
+				}
+				fresh[key] = mark
+				pending = append(pending, l)
+			}
+			if len(pending) > 0 {
+				bl.lessons = pending
+				due = append(due, bl)
+			}
+		}
+		for key, mark := range fresh {
+			s.ExamSent[key] = mark
+		}
+	})
+	if len(due) == 0 || b.muted(muteExams) {
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("🎓 <b>Скоро зачёты и экзамены</b>\n")
+	lastDay := ""
+	for _, bl := range due {
+		if day := bl.start.Format(dateKey); day != lastDay {
+			lastDay = day
+			when := relDay(bl.start, now)
+			if when == "" {
+				when = "через " + daysWord(int(startOfDay(bl.start).Sub(today).Hours()/24+0.5))
+			}
+			fmt.Fprintf(&sb, "\n📌 <b>%s</b> · %s\n", capitalize(dayTitle(bl.start)), when)
+		}
+		for _, l := range bl.lessons {
+			sb.WriteString(controlLine(l, bl.start) + "\n")
+		}
+	}
+	b.sendGroupKB(ctx, sb.String(), keyboard(row(btn("🎓 Все зачёты и экзамены", "ex"))))
+}
+
+// controlLine — «📝 09:00 · Экзамен — Физика» и вторая строка: где и у кого.
+func controlLine(l storage.Lesson, start time.Time) string {
+	t, title := splitType(l)
+	line := fmt.Sprintf("%s %s · <b>%s</b> — %s", t.emoji, start.Format("15:04"), capitalize(t.name), esc(title))
+	var extra []string
+	if l.Location != "" {
+		extra = append(extra, "📍 "+esc(l.Location))
+	}
+	if l.Teacher != "" {
+		extra = append(extra, "👤 "+esc(l.Teacher))
+	}
+	if len(extra) > 0 {
+		line += "\n   " + strings.Join(extra, " · ")
+	}
+	return line
 }

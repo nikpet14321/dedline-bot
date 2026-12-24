@@ -62,10 +62,17 @@ type Bot struct {
 	ai interface { // поддержка; nil — ИИ не настроен
 		Answer(ctx context.Context, msgs []ai.Message) (string, error)
 	}
-	asking map[int64]asking // от кого бот ждёт вопрос, идею или ответ; только для цикла обновлений
+	albums   map[int64]asking // последний альбом со скриншотами; только для цикла обновлений
+	polls    pollTimers
+	fileBase string // только для тестов: откуда скачивать файлы Telegram
+
+	guesses guesses          // дедлайны из обычного текста, которые ждут подтверждения
+	asking  map[int64]asking // от кого бот ждёт вопрос, идею или ответ; только для цикла обновлений
 
 	from  topicRef     // из какой темы пришло сообщение, на которое отвечаем; только для цикла обновлений
 	moved atomic.Int64 // новый ID группы, если она стала супергруппой
+
+	settings atomic.Pointer[storage.Settings] // копия из состояния: права и тихие часы спрашивают и под его блокировкой
 
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
@@ -116,6 +123,7 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 		b.ai = ai.New(cfg.AIURL, cfg.AIKey, cfg.AIModel)
 	}
 	b.loadMove()
+	b.loadSettings()
 	return b, nil
 }
 
@@ -463,6 +471,10 @@ func (b *Bot) helpText(admin bool) string {
 	if b.appEnabled() {
 		appHelp = "\n/app — открыть приложение: всё то же, но нагляднее"
 	}
+	free := ""
+	if b.aiOn() {
+		free = ". Можно без команды: напиши мне в личку «в пятницу реферат по физике», и ИИ заполнит дедлайн сам (текст уйдёт внешнему сервису)"
+	}
 	t := `🤖 Бот дедлайнов РТУ МИРЭА
 
 /deadlines — ближайшие дедлайны из СДО
@@ -471,7 +483,7 @@ func (b *Bot) helpText(admin bool) string {
 /week — расписание на неделю
 /nextweek — на следующую неделю
 /exams — зачёты, экзамены и сколько до сессии
-/add — добавить личный дедлайн: увидишь его только ты
+/add — добавить личный дедлайн: увидишь его только ты` + free + `
 /manual — свои дедлайны
 /files — домашние задания в PDF
 /support — задать вопрос о боте
@@ -479,7 +491,7 @@ func (b *Bot) helpText(admin bool) string {
 /chatid — ID этого чата
 /myid — твой Telegram ID` + appHelp + `
 
-В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час.
+В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час. О зачётах и экзаменах — за 7 дней, 3 дня и накануне.
 
 Домашку в PDF от старосты и зама скачивай через /files.
 

@@ -315,6 +315,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 			answer = cut(answer, 190)
 			return
 		}
+	case strings.HasPrefix(data, "v:"):
+		answer = cut(b.voteCallback(cq), 190)
+		return
+	case strings.HasPrefix(data, "g:"):
+		if sc, answer = b.guessCallback(ctx, cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
 	case strings.HasPrefix(data, "t:"):
 		if sc, answer = b.ticketCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)

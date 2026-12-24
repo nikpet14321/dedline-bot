@@ -134,7 +134,9 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		"sdoDead":   dead || !b.hasSession(),
 		"checkedAt": unixOrZero(checked),
 		"reminders": marks,
+		"ai":        b.aiOn(),
 		"quiet":     b.quietText(),
+		"muted":     b.mutedKinds(),
 		"deadlines": deadlines,
 		"exams":     exams,
 		"session":   b.sessionDTO(weeks, now),
@@ -149,7 +151,7 @@ func unixOrZero(t time.Time) int64 {
 }
 
 func (b *Bot) quietText() string {
-	from, to := b.cfg.QuietFrom, b.cfg.QuietTo
+	from, to := b.quietHours()
 	if from == to {
 		return ""
 	}
@@ -252,7 +254,7 @@ func (b *Bot) apiSchedule(_ context.Context, r *http.Request, _ webapp.User) (an
 
 const (
 	maxNameLen   = 200
-	maxCourseLen = 40 // как в /add: дальше двоеточие уже не считается курсом
+	maxCourseLen = maxFileSubject
 )
 
 // deadlineInput читает и проверяет форму дедлайна из приложения.
@@ -712,9 +714,10 @@ func (b *Bot) apiSSO(ctx context.Context, r *http.Request, _ webapp.User) (any, 
 // ---------- поддержка и предложка ----------
 
 type ticketMsgDTO struct {
-	From string `json:"from"`
-	Text string `json:"text"`
-	At   int64  `json:"at"`
+	From  string `json:"from"`
+	Text  string `json:"text"`
+	At    int64  `json:"at"`
+	Photo bool   `json:"photo,omitempty"` // картинка грузится отдельно: tickets/<id>/photo/<номер сообщения>
 }
 
 type ticketDTO struct {
@@ -730,6 +733,8 @@ type ticketDTO struct {
 	NoDM     bool           `json:"noDM,omitempty"`     // ответ владельца не дошёл в личку
 	Archived bool           `json:"archived,omitempty"` // это и следующее видит только владелец
 	Deleted  bool           `json:"deleted,omitempty"`
+	Poll     bool           `json:"poll,omitempty"` // идёт голосование группы
+	Votes    int            `json:"votes,omitempty"`
 	Updated  int64          `json:"updated"`
 	Msgs     []ticketMsgDTO `json:"msgs"`
 }
@@ -740,8 +745,11 @@ func newTicketDTO(t *storage.Ticket, viewer int64) ticketDTO {
 	if t.Author == "" {
 		out.Mine = false // по этой пометке можно было бы узнать автора анонимной идеи
 	}
+	if pollOpen(t) {
+		out.Poll, out.Votes = true, len(t.Poll.Votes)
+	}
 	for _, m := range t.Msgs {
-		out.Msgs = append(out.Msgs, ticketMsgDTO{m.From, m.Text, m.At.Unix()})
+		out.Msgs = append(out.Msgs, ticketMsgDTO{m.From, m.Text, m.At.Unix(), m.Photo != ""})
 	}
 	return out
 }
@@ -798,18 +806,48 @@ func ticketsRev(s *storage.State, user int64, admin bool) string {
 
 func (b *Bot) apiOpenTicket(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
 	var in struct {
-		Kind string `json:"kind"`
-		Text string `json:"text"`
-		Anon bool   `json:"anon"`
+		Kind  string `json:"kind"`
+		Text  string `json:"text"`
+		Anon  bool   `json:"anon"`
+		Photo string `json:"photo"` // base64
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	t, err := b.openTicket(ctx, in.Kind, tgUser(u), in.Anon, in.Text)
+	msg, err := b.appSaid(in.Text, in.Photo, u.ID, false)
+	if err != nil {
+		return nil, err
+	}
+	t, err := b.openTicket(ctx, in.Kind, tgUser(u), in.Anon, msg)
 	if err == nil {
 		t, err = b.answerTicket(ctx, t.ID)
 	}
 	return ownTicket(t, u.ID, err)
+}
+
+// appSaid собирает сообщение из приложения. Картинку загружает в последнюю очередь, когда понятно,
+// что сообщение примут.
+func (b *Bot) appSaid(text, photo string, user int64, owner bool) (said, error) {
+	msg := said{text: text}
+	data, err := readPhoto(photo)
+	if err != nil || data == nil {
+		return msg, err
+	}
+	if _, err := (said{text, "…"}).check(false); err != nil {
+		return msg, err
+	}
+	if !owner {
+		if err := b.mustMember(user); err != nil {
+			return msg, err
+		}
+		many := false
+		b.store.View(func(s *storage.State) { many = b.tooMany(s, user) })
+		if many {
+			return msg, errTooManyMsgs
+		}
+	}
+	msg.photo, err = b.uploadPhoto(data)
+	return msg, err
 }
 
 func ownTicket(t *storage.Ticket, user int64, err error) (any, error) {
@@ -829,6 +867,7 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 	var in struct {
 		Text   string `json:"text"`
 		Status string `json:"status"`
+		Photo  string `json:"photo"` // base64
 		Owner  bool   `json:"owner"` // отвечает владелец, а не автор
 	}
 	if err := readJSON(r, &in); err != nil {
@@ -837,11 +876,15 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 	var t *storage.Ticket
 	switch r.PathValue("do") {
 	case "reply":
+		if t, err = b.ticket(id); err != nil || in.Owner && !b.isAdminID(u.ID) || !in.Owner && !owns(t, u.ID) {
+			return nil, errNoTicket
+		}
+		msg, err := b.appSaid(in.Text, in.Photo, u.ID, in.Owner)
+		if err != nil {
+			return nil, err
+		}
 		if in.Owner {
-			if !b.isAdminID(u.ID) {
-				return nil, errNoTicket
-			}
-			t, delivered, err := b.ownerReply(id, in.Text)
+			t, delivered, err := b.ownerReply(id, msg)
 			if err != nil {
 				return nil, err
 			}
@@ -849,9 +892,20 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 			d.NoDM = !delivered
 			return d, nil
 		}
-		if t, err = b.userReply(ctx, u.ID, id, in.Text); err == nil {
+		if t, err = b.userReply(ctx, u.ID, id, msg); err == nil {
 			t, err = b.answerTicket(ctx, id)
 		}
+		return ownTicket(t, u.ID, err)
+	case "publish", "unpublish":
+		if r.PathValue("do") == "publish" {
+			t, err = b.publishIdea(ctx, id, u.ID, in.Text)
+		} else {
+			t, err = b.closePoll(id, u.ID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return ownerTicket(t, u.ID), nil
 	case "human":
 		t, err = b.callHuman(ctx, id, func(t *storage.Ticket) bool { return owns(t, u.ID) }, "автор просит позвать человека")
 	case "status":

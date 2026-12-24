@@ -118,7 +118,7 @@ func TestWebDeadlines(t *testing.T) {
 		"далеко":       `{"date":"2099-01-01","name":"x"}`,
 		"не дата":      `{"date":"2026-02-31","name":"x"}`,
 		"длинно":       `{"date":"2026-12-31","name":"` + strings.Repeat("я", 201) + `"}`,
-		"длинный курс": `{"date":"2026-12-31","name":"x","course":"` + strings.Repeat("я", 41) + `"}`,
+		"длинный курс": `{"date":"2026-12-31","name":"x","course":"` + strings.Repeat("я", maxCourseLen+1) + `"}`,
 	} {
 		if code, r := c.do(555, "POST", "/api/deadlines", body); code != 400 || r["error"] == "" {
 			t.Errorf("%s: %d %v", name, code, r)
@@ -341,4 +341,13 @@ func TestStartWebApp(t *testing.T) {
 	if m := take(out); len(m) != 1 || !strings.Contains(m[0].text, "Приложение не запустилось") {
 		t.Errorf("нет сообщения владельцу: %+v", m)
 	}
+}
+
+// raw — GET-запрос, ответ на который может быть не JSON.
+func (t *filesTest) raw(id int64, path string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Authorization", "tma "+signInit(id, "Аня", time.Now()))
+	w := httptest.NewRecorder()
+	t.c.h.ServeHTTP(w, r)
+	return w
 }

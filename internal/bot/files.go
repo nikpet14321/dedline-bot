@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -174,6 +175,18 @@ func matchSubject(list []string, s string) string {
 	return ""
 }
 
+var subjectNoise = regexp.MustCompile(`\([^)]*\)|\d+|[^\p{L}\s]|(?i:семестр|часть)`)
+
+// sameSubject — один ли это предмет. В СДО и в расписании названия немного отличаются:
+// «Физика (часть 2)» и «Физика», «Алгоритмы и структуры данных» и «АиСД».
+func sameSubject(a, b string) bool {
+	x, y := plain(subjectNoise.ReplaceAllString(a, " ")), plain(subjectNoise.ReplaceAllString(b, " "))
+	if x == "" || y == "" {
+		return false
+	}
+	return x == y || plain(courseAbbr(a)) == y || plain(courseAbbr(b)) == x
+}
+
 // readCaption достаёт из подписи к файлу предмет и название. Что не понял — оставляет пустым.
 func readCaption(list []string, caption string) (subject, title string) {
 	caption = clean(caption)
@@ -272,7 +285,11 @@ func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 	case b.takeTicketText(ctx, m):
 		return true
 	case (m.Document != nil || len(m.Photo) > 0) && !b.isEditorID(m.From.ID):
-		b.reply(m, capitalize(filesReadOnly))
+		text := capitalize(filesReadOnly)
+		if m.Document == nil {
+			text = "Скриншот к вопросу о боте пришли после команды /support, к идее — после /idea."
+		}
+		b.reply(m, text)
 		return true
 	case m.Document != nil:
 		b.takeFile(m)
@@ -281,7 +298,7 @@ func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 		b.reply(m, "Фото я не сохраняю, нужен файл PDF. "+filesHelp)
 		return true
 	case m.Text != "" && !m.IsCommand():
-		return b.takeSubject(m)
+		return b.takeSubject(m) || b.takeFreeText(ctx, m, m.Text)
 	}
 	return false
 }
@@ -711,7 +728,9 @@ type fileDTO struct {
 	CanDrop bool   `json:"canDrop,omitempty"`
 }
 
-func (b *Bot) apiFiles(_ context.Context, _ *http.Request, u webapp.User) (any, error) {
+// apiFiles отдаёт все файлы, а с ?course=… — только по предмету дедлайна.
+func (b *Bot) apiFiles(_ context.Context, r *http.Request, u webapp.User) (any, error) {
+	course := r.URL.Query().Get("course")
 	list := []fileDTO{}
 	switch b.memberProblem(u.ID) {
 	case memberUnknown:
@@ -720,6 +739,9 @@ func (b *Bot) apiFiles(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		return map[string]any{"member": false, "files": list}, nil
 	}
 	for _, f := range b.readyFiles() {
+		if course != "" && !sameSubject(course, f.Subject) {
+			continue
+		}
 		list = append(list, fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, CanDrop: b.isEditorID(u.ID)})
 	}
 	var used int64

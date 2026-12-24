@@ -205,31 +205,37 @@ func (b *Bot) webHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", webapp.Static())
 	for pattern, h := range map[string]http.HandlerFunc{
-		"GET /api/state":                 b.guard(forAll, b.apiState),
-		"GET /api/schedule":              b.guard(forAll, b.apiSchedule),
-		"GET /api/subjects":              b.guard(forAll, b.apiSubjects),
-		"GET /api/subject":               b.guard(forAll, b.apiSubject),
-		"GET /api/teachers":              b.guard(forAll, b.apiTeachers),
-		"GET /api/teacher/{id}":          b.guard(forAll, b.apiTeacher),
-		"GET /api/feed":                  b.guard(forAll, b.apiFeed),
-		"GET /api/files":                 b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
-		"POST /api/files/{id}/send":      b.guard(forAll, b.apiSendFile),
-		"POST /api/files/{id}/delete":    b.guard(forAll, b.apiDeleteFile),
-		"GET /api/tickets":               b.guard(forAll, b.apiTickets),
-		"POST /api/tickets":              b.guard(forMember, b.apiOpenTicket),
-		"POST /api/tickets/{id}/{do}":    b.guard(forAll, b.apiTicketDo), // чьё обращение, проверяет сам обработчик
-		"POST /api/deadlines":            b.guard(forMember, b.apiAddDeadline),
-		"POST /api/deadlines/{n}":        b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
-		"POST /api/deadlines/{n}/delete": b.guard(forAll, b.apiDeleteDeadline),
-		"GET /api/grades":                b.guard(forAdmin, b.apiGrades),
-		"GET /api/courses":               b.guard(forAdmin, b.apiCourses),
-		"GET /api/notifications":         b.guard(forAdmin, b.apiNotifications),
-		"GET /api/status":                b.guard(forAdmin, b.apiStatus),
-		"GET /api/report":                b.guard(forAdmin, b.apiReport),
-		"POST /api/check":                b.guard(forAdmin, b.apiCheck),
-		"POST /api/pin":                  b.guard(forAdmin, b.apiPin),
-		"POST /api/cookie":               b.guard(forAdmin, b.apiCookie),
-		"POST /api/sso":                  b.guard(forAdmin, b.apiSSO),
+		"GET /api/state":                  b.guard(forAll, b.apiState),
+		"GET /api/schedule":               b.guard(forAll, b.apiSchedule),
+		"GET /api/subjects":               b.guard(forAll, b.apiSubjects),
+		"GET /api/subject":                b.guard(forAll, b.apiSubject),
+		"GET /api/teachers":               b.guard(forAll, b.apiTeachers),
+		"GET /api/teacher/{id}":           b.guard(forAll, b.apiTeacher),
+		"GET /api/feed":                   b.guard(forAll, b.apiFeed),
+		"GET /api/files":                  b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
+		"POST /api/files/{id}/send":       b.guard(forAll, b.apiSendFile),
+		"POST /api/files/{id}/delete":     b.guard(forAll, b.apiDeleteFile),
+		"GET /api/tickets":                b.guard(forAll, b.apiTickets),
+		"POST /api/tickets":               b.guard(forMember, b.apiOpenTicket, maxPhotoBody),
+		"POST /api/tickets/{id}/{do}":     b.guard(forAll, b.apiTicketDo, maxPhotoBody), // чьё обращение, проверяет сам обработчик
+		"GET /api/tickets/{id}/photo/{i}": b.guard(forAll, b.apiTicketPhoto),
+		"GET /api/polls":                  b.guard(forMember, b.apiPolls),
+		"POST /api/polls/{id}/vote":       b.guard(forMember, b.apiVote),
+		"POST /api/deadlines":             b.guard(forMember, b.apiAddDeadline),
+		"POST /api/deadlines/parse":       b.guard(forMember, b.apiParseDeadline),
+		"POST /api/deadlines/{n}":         b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
+		"POST /api/deadlines/{n}/delete":  b.guard(forAll, b.apiDeleteDeadline),
+		"GET /api/grades":                 b.guard(forAdmin, b.apiGrades),
+		"GET /api/courses":                b.guard(forAdmin, b.apiCourses),
+		"GET /api/notifications":          b.guard(forAdmin, b.apiNotifications),
+		"GET /api/status":                 b.guard(forAdmin, b.apiStatus),
+		"GET /api/settings":               b.guard(forAdmin, b.apiSettings),
+		"POST /api/settings":              b.guard(forAdmin, b.apiSaveSettings),
+		"GET /api/report":                 b.guard(forAdmin, b.apiReport),
+		"POST /api/check":                 b.guard(forAdmin, b.apiCheck),
+		"POST /api/pin":                   b.guard(forAdmin, b.apiPin),
+		"POST /api/cookie":                b.guard(forAdmin, b.apiCookie),
+		"POST /api/sso":                   b.guard(forAdmin, b.apiSSO),
 	} {
 		mux.HandleFunc(pattern, h)
 	}
@@ -239,8 +245,12 @@ func (b *Bot) webHandler() http.Handler {
 	return mux
 }
 
-// guard проверяет подпись Telegram и права, вызывает fn и отдаёт JSON.
-func (b *Bot) guard(need access, fn apiFunc) http.HandlerFunc {
+// guard проверяет подпись Telegram и права, вызывает fn и отдаёт JSON. limit — размер запроса, если обычного мало.
+func (b *Bot) guard(need access, fn apiFunc, limit ...int64) http.HandlerFunc {
+	size := int64(maxBody)
+	if len(limit) > 0 {
+		size = limit[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := strings.CutPrefix(r.Header.Get("Authorization"), "tma ")
 		u, err := webapp.Validate(raw, b.cfg.TelegramToken, time.Now(), initDataMaxAge)
@@ -262,7 +272,7 @@ func (b *Bot) guard(need access, fn apiFunc) http.HandlerFunc {
 				return
 			}
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		r.Body = http.MaxBytesReader(w, r.Body, size)
 		ctx := r.Context()
 		if r.Method != http.MethodGet {
 			ctx = context.WithoutCancel(ctx) // начатое действие доводим до конца, даже если приложение закрыли
@@ -275,6 +285,14 @@ func (b *Bot) guard(need access, fn apiFunc) http.HandlerFunc {
 				ae = apiErr{http.StatusInternalServerError, "Что-то сломалось на стороне бота. Попробуй ещё раз."}
 			}
 			writeJSON(w, ae.code, map[string]string{"error": ae.msg})
+			return
+		}
+		if f, ok := data.(rawFile); ok {
+			h := w.Header()
+			h.Set("Content-Type", f.ctype)
+			h.Set("Cache-Control", "no-store")
+			h.Set("X-Content-Type-Options", "nosniff")
+			w.Write(f.data)
 			return
 		}
 		writeJSON(w, http.StatusOK, data)

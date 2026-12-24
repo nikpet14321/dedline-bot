@@ -45,7 +45,7 @@ func TestSupportWithAI(tt *testing.T) {
 	ctx := context.Background()
 	ann := &tgbotapi.User{ID: 11, FirstName: "Аня", UserName: "anya"}
 
-	q, err := t.b.openTicket(ctx, kindSupport, ann, true, "не приходят напоминания")
+	q, err := t.b.openTicket(ctx, kindSupport, ann, true, said{text: "не приходят напоминания"})
 	if err != nil || q.Author != "Аня" { // анонимными бывают только идеи
 		t.Fatalf("%+v %v", q, err)
 	}
@@ -63,7 +63,7 @@ func TestSupportWithAI(tt *testing.T) {
 
 	// Не знает — вопрос уходит владельцу, дальше ИИ молчит.
 	f.reply = "Хм. " + needHumanToken
-	if _, err = t.b.userReply(ctx, 11, q.ID, "не помогло"); err != nil {
+	if _, err = t.b.userReply(ctx, 11, q.ID, said{text: "не помогло"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.got) != 2 { // система и первый вопрос; новое ещё не отправляли
@@ -75,7 +75,7 @@ func TestSupportWithAI(tt *testing.T) {
 	}
 	t.want(t.take(), fmt.Sprintf("sendMessage|%d", adminID), "Вопрос №1", "Аня", "ИИ не знает ответа", "не помогло", "t:r:1")
 	calls := f.calls
-	if _, err = t.b.userReply(ctx, 11, q.ID, "ещё деталь"); err != nil {
+	if _, err = t.b.userReply(ctx, 11, q.ID, said{text: "ещё деталь"}); err != nil {
 		t.Fatal(err)
 	}
 	t.b.answerTicket(ctx, q.ID)
@@ -86,12 +86,12 @@ func TestSupportWithAI(tt *testing.T) {
 
 	// Ошибка, дневной лимит и просьба позвать человека, пока ИИ думает.
 	f.reply, f.err = "", errors.New("сеть")
-	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, "вопрос два")
+	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, said{text: "вопрос два"})
 	q, _ = t.b.answerTicket(ctx, q.ID)
 	t.want(t.take(), "ИИ не ответил")
 	f.reply, f.err = "ответ", nil
-	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, "вопрос три")
-	if _, err := t.b.userReply(ctx, 11, q.ID, "ау-ау"); err == nil || !strings.Contains(err.Error(), "Подожди") {
+	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, said{text: "вопрос три"})
+	if _, err := t.b.userReply(ctx, 11, q.ID, said{text: "ау-ау"}); err == nil || !strings.Contains(err.Error(), "Подожди") {
 		t.Errorf("пока думает: %v", err)
 	}
 	f.hook = func() {
@@ -103,12 +103,12 @@ func TestSupportWithAI(tt *testing.T) {
 	}
 	f.hook = nil
 	for range 2 {
-		q, _ = t.b.openTicket(ctx, kindSupport, ann, false, "ещё вопрос")
+		q, _ = t.b.openTicket(ctx, kindSupport, ann, false, said{text: "ещё вопрос"})
 		t.b.answerTicket(ctx, q.ID)
 	}
 	t.take()
 	calls = f.calls
-	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, "сверх лимита")
+	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, said{text: "сверх лимита"})
 	t.b.answerTicket(ctx, q.ID)
 	t.want(t.take(), "Дневной лимит")
 	if f.calls != calls {
@@ -116,7 +116,7 @@ func TestSupportWithAI(tt *testing.T) {
 	}
 
 	// После перезапуска брошенный вопрос уходит владельцу.
-	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, "упавший вопрос")
+	q, _ = t.b.openTicket(ctx, kindSupport, ann, false, said{text: "упавший вопрос"})
 	t.b.recoverTickets(ctx)
 	t.want(t.take(), "упавший вопрос", "перезапустился")
 	if q, _ = t.b.ticket(q.ID); !q.Wait {
@@ -131,7 +131,7 @@ func TestSupportChat(tt *testing.T) {
 	// Без ИИ вопрос сразу у владельца. Обычный текст без команды бот не трогает.
 	t.want(text(11, "/support"), "Поддержка", "Ответит владелец бота", "t:x")
 	t.want(text(11, "ок"), "чуть подробнее")
-	t.want(t.msg(11, tgbotapi.Message{Photo: []tgbotapi.PhotoSize{{FileID: "p"}}}), "только текст")
+	t.want(t.msg(11, tgbotapi.Message{Sticker: &tgbotapi.Sticker{FileID: "s"}}), "текст или скриншот")
 	t.want(text(11, "где <файлы>?"), fmt.Sprintf("sendMessage|%d", adminID), "где &lt;файлы&gt;?", "sendMessage|11", "Вопрос №1</b> передал")
 	if got := text(11, "просто текст"); got != "" {
 		t.Errorf("ответил на обычный текст: %s", got)
@@ -195,7 +195,7 @@ func TestSupportChat(tt *testing.T) {
 
 	// Личка закрыта — ответ ждёт в приложении.
 	t.fail["sendMessage"] = `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`
-	if q, delivered, err := t.b.ownerReply(2, "сделаю"); err != nil || delivered || !q.Unread {
+	if q, delivered, err := t.b.ownerReply(2, said{text: "сделаю"}); err != nil || delivered || !q.Unread {
 		t.Errorf("%+v %v %v", q, delivered, err)
 	}
 	delete(t.fail, "sendMessage")
@@ -267,7 +267,7 @@ func TestTicketArchive(tt *testing.T) {
 		t.Errorf("архив: %+v", q)
 	}
 	t.msg(11, tgbotapi.Message{Text: "/today"})
-	if _, err := t.b.userReply(ctx, 11, 3, "ещё вопрос"); err != nil {
+	if _, err := t.b.userReply(ctx, 11, 3, said{text: "ещё вопрос"}); err != nil {
 		t.Fatal(err)
 	}
 	if q, _ = t.b.ticket(3); q.Archived || q.Status != "" {
@@ -311,7 +311,7 @@ func TestDeleteWhileAIThinks(tt *testing.T) {
 	t := newFilesTest(tt)
 	f := &fakeAI{reply: "ответ"}
 	t.b.ai, t.b.cfg.AIDailyLimit = f, 10
-	q, _ := t.b.openTicket(context.Background(), kindSupport, &tgbotapi.User{ID: 11, FirstName: "Аня"}, false, "вопрос")
+	q, _ := t.b.openTicket(context.Background(), kindSupport, &tgbotapi.User{ID: 11, FirstName: "Аня"}, false, said{text: "вопрос"})
 	f.hook = func() { t.b.deleteTicket(q.ID, 11) }
 	t.take()
 	t.b.finishAnswer(context.Background(), &tgbotapi.Message{From: &tgbotapi.User{ID: 11}, Chat: &tgbotapi.Chat{ID: 11, Type: "private"}}, q.ID)
@@ -346,19 +346,19 @@ func TestSupportChatAI(tt *testing.T) {
 func TestTicketLimits(tt *testing.T) {
 	t := newFilesTest(tt)
 	ctx, ann := context.Background(), &tgbotapi.User{ID: 11, FirstName: "Аня"}
-	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, strings.Repeat("я", maxTicketText+1)); err == nil {
+	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, said{text: strings.Repeat("я", maxTicketText+1)}); err == nil {
 		t.Error("слишком длинное принято")
 	}
 	for range maxUserPerDay {
-		if _, err := t.b.openTicket(ctx, kindIdea, ann, false, "идея"); err != nil {
+		if _, err := t.b.openTicket(ctx, kindIdea, ann, false, said{text: "идея"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, "идея"); err != errTooManyMsgs {
+	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, said{text: "идея"}); err != errTooManyMsgs {
 		t.Errorf("лимит: %v", err)
 	}
 	t.b.clock = func() time.Time { return time.Now().Add(25 * time.Hour) }
-	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, "идея"); err != nil {
+	if _, err := t.b.openTicket(ctx, kindIdea, ann, false, said{text: "идея"}); err != nil {
 		t.Errorf("на следующий день: %v", err)
 	}
 
@@ -409,7 +409,7 @@ func TestWebTickets(tt *testing.T) {
 		t.Error("видимость обращений")
 	}
 	raw, _ := json.Marshal(list(adminID, "all")[0])
-	if s := string(raw); strings.Contains(s, "Аня") || strings.Contains(s, "11,") || strings.Contains(s, "user") && strings.Contains(s, "user_id") {
+	if s := string(raw); strings.Contains(s, "Аня") || strings.Contains(s, ":11,") || strings.Contains(s, "user") && strings.Contains(s, "user_id") {
 		t.Errorf("анонимная идея: %s", s)
 	}
 	post(adminID, "", `{"kind":"idea","text":"своя","anon":true}`, 200)

@@ -46,7 +46,8 @@ var ideaStatus = map[string]string{"new": "на рассмотрении", "plan
 type asking struct {
 	kind   string // новое обращение…
 	anon   bool
-	ticket int // …или ответ в уже открытом
+	ticket int    // …или ответ в уже открытом
+	album  string // …или остальные фото из того же сообщения
 	at     time.Time
 }
 
@@ -85,6 +86,10 @@ func findTicket(s *storage.State, id int) *storage.Ticket {
 func copyTicket(t *storage.Ticket) *storage.Ticket {
 	c := *t
 	c.Msgs = append([]storage.TicketMsg(nil), t.Msgs...)
+	if t.Poll != nil {
+		p := *t.Poll
+		c.Poll = &p
+	}
 	return &c
 }
 
@@ -118,15 +123,18 @@ func (b *Bot) mustMember(id int64) error {
 	}
 }
 
-func ticketText(text string) (string, error) {
-	text = strings.TrimSpace(text)
-	switch n := len([]rune(text)); {
-	case n < 3:
-		return "", apiErr{http.StatusBadRequest, "Напиши чуть подробнее."}
+// check проверяет сообщение. fresh — это новое обращение: пары букв для него мало, а в переписке «Ок» хватит.
+func (m said) check(fresh bool) (said, error) {
+	m.text = strings.TrimSpace(m.text)
+	switch n := len([]rune(m.text)); {
+	case n == 0 && m.photo == "":
+		return said{}, apiErr{http.StatusBadRequest, "Напиши текст или приложи скриншот."}
+	case fresh && n < 3 && m.photo == "":
+		return said{}, apiErr{http.StatusBadRequest, "Напиши чуть подробнее."}
 	case n > maxTicketText:
-		return "", apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов, а у тебя %d.", maxTicketText, n)}
+		return said{}, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов, а у тебя %d.", maxTicketText, n)}
 	}
-	return text, nil
+	return m, nil
 }
 
 // tooMany — не слишком ли много человек написал за сутки. Вызывать под блокировкой состояния.
@@ -150,11 +158,11 @@ var errTooManyMsgs = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно 
 // ---------- действия ----------
 
 // openTicket создаёт обращение. Идея сразу уходит владельцу, а на вопрос дальше отвечает answerTicket.
-func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, anon bool, text string) (*storage.Ticket, error) {
+func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, anon bool, msg said) (*storage.Ticket, error) {
 	if by == nil || kind != kindSupport && kind != kindIdea {
 		return nil, apiErr{http.StatusBadRequest, "Не понял, что это: вопрос или идея."}
 	}
-	text, err := ticketText(text)
+	msg, err := msg.check(true)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +176,10 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 		}
 		s.TicketSeq++
 		t := &storage.Ticket{ID: s.TicketSeq, Num: s.NextTicketNum(kind), Kind: kind, UserID: by.ID, Updated: b.now(),
-			Msgs: []storage.TicketMsg{{From: fromUser, Text: text, At: b.now()}}}
+			Msgs: []storage.TicketMsg{{From: fromUser, Text: msg.text, Photo: msg.photo, At: b.now()}}}
+		if kind == kindSupport && msg.photo != "" { // ИИ картинок не видит
+			t.Human, t.Wait = true, true
+		}
 		if kind == kindIdea {
 			t.Status, t.Wait = "new", true
 		}
@@ -186,7 +197,7 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 	if out == nil {
 		return nil, errTooManyMsgs
 	}
-	if kind == kindIdea {
+	if out.Wait {
 		b.tellOwner(ctx, out, "")
 	}
 	return out, nil
@@ -204,8 +215,8 @@ func trimTickets(list []*storage.Ticket) []*storage.Ticket {
 }
 
 // userReply дописывает сообщение автора. Если вопросом занимается ИИ, дальше нужен answerTicket.
-func (b *Bot) userReply(ctx context.Context, user int64, id int, text string) (*storage.Ticket, error) {
-	text, err := ticketText(text)
+func (b *Bot) userReply(ctx context.Context, user int64, id int, msg said) (*storage.Ticket, error) {
+	msg, err := msg.check(false)
 	if err != nil {
 		return nil, err
 	}
@@ -225,10 +236,11 @@ func (b *Bot) userReply(ctx context.Context, user int64, id int, text string) (*
 		}
 		if t.Kind == kindSupport {
 			t.Status = "" // закрытый вопрос открывается снова
+			t.Human = t.Human || msg.photo != ""
 		}
 		t.Unread, t.Archived = false, false // новое сообщение возвращает обращение из архива
 		t.Wait = t.Kind == kindIdea || t.Human
-		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromUser, Text: text, At: b.now()})
+		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromUser, Text: msg.text, Photo: msg.photo, At: b.now()})
 		return nil
 	})
 	if err == nil && t.Wait {
@@ -258,18 +270,12 @@ func (b *Bot) callHuman(ctx context.Context, id int, allowed func(t *storage.Tic
 // answerTicket отвечает на вопрос через ИИ или передаёт его владельцу. Может идти долго.
 func (b *Bot) answerTicket(ctx context.Context, id int) (*storage.Ticket, error) {
 	var t *storage.Ticket
-	used, since := 0, b.now().Add(-24*time.Hour)
+	used := 0
 	b.store.View(func(s *storage.State) {
 		if x := findTicket(s, id); x != nil {
 			t = copyTicket(x)
 		}
-		for _, x := range s.Tickets {
-			for _, m := range x.Msgs {
-				if m.From == fromAI && m.At.After(since) {
-					used++
-				}
-			}
-		}
+		used = b.aiUsed(s)
 	})
 	if t == nil {
 		return nil, errNoTicket
@@ -328,8 +334,8 @@ func (b *Bot) ticket(id int) (*storage.Ticket, error) {
 
 // ownerReply сохраняет ответ владельца и пересылает его автору. delivered — дошёл ли он в личку:
 // если нет, автор увидит ответ в приложении.
-func (b *Bot) ownerReply(id int, text string) (t *storage.Ticket, delivered bool, err error) {
-	if text, err = ticketText(text); err != nil {
+func (b *Bot) ownerReply(id int, msg said) (t *storage.Ticket, delivered bool, err error) {
+	if msg, err = msg.check(false); err != nil {
 		return nil, false, err
 	}
 	t, err = b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
@@ -340,13 +346,14 @@ func (b *Bot) ownerReply(id int, text string) (t *storage.Ticket, delivered bool
 			t.Human, t.Status = true, ""
 		}
 		t.Wait, t.Unread = false, true
-		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromOwner, Text: text, At: b.now()})
+		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromOwner, Text: msg.text, Photo: msg.photo, At: b.now()})
 		return nil
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	return t, b.tellAuthor(t, fmt.Sprintf("💬 <b>%s</b> · ответ владельца бота\n\n%s", ticketTitle(t), esc(text))), nil
+	b.sendShot(t.UserID, t)
+	return t, b.tellAuthor(t, fmt.Sprintf("💬 <b>%s</b> · ответ владельца бота\n\n%s", ticketTitle(t), esc(msgText(t.Msgs[len(t.Msgs)-1])))), nil
 }
 
 // setTicketStatus: вопрос можно закрыть, идее — поставить статус.
@@ -368,14 +375,15 @@ func (b *Bot) setTicketStatus(id int, user int64, status string) (*storage.Ticke
 		return nil
 	})
 	if err == nil && changed && t.Kind == kindIdea && !t.Deleted {
-		b.tellAuthor(t, fmt.Sprintf("💡 <b>%s</b>: %s\n\n%s", ticketTitle(t), ideaStatus[status], esc(cut(t.Msgs[0].Text, 300))))
+		b.tellAuthor(t, fmt.Sprintf("💡 <b>%s</b>: %s\n\n%s", ticketTitle(t), ideaStatus[status], esc(cut(msgText(t.Msgs[0]), 300))))
 	}
+	b.pollChanged(t)
 	return t, err
 }
 
 // deleteTicket убирает обращение у автора. У владельца переписка остаётся в архиве.
 func (b *Bot) deleteTicket(id int, user int64) error {
-	_, err := b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
+	t, err := b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
 		if !owns(t, user) {
 			return errNoTicket
 		}
@@ -383,12 +391,13 @@ func (b *Bot) deleteTicket(id int, user int64) error {
 		shelve(t)
 		return nil
 	})
+	b.pollChanged(t)
 	return err
 }
 
 // archiveTicket убирает обращение в архив владельца или возвращает оттуда. У автора оно остаётся на месте.
 func (b *Bot) archiveTicket(id int, user int64, in bool) (*storage.Ticket, error) {
-	return b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
+	t, err := b.changeTicket(id, func(_ *storage.State, t *storage.Ticket) error {
 		if !b.isAdminID(user) {
 			return errNoTicket
 		}
@@ -399,6 +408,8 @@ func (b *Bot) archiveTicket(id int, user int64, in bool) (*storage.Ticket, error
 		}
 		return nil
 	})
+	b.pollChanged(t)
+	return t, err
 }
 
 // shelve кладёт обращение в архив. Вопрос заодно закрывается: отвечать на него больше никто не будет.
@@ -425,6 +436,17 @@ func (b *Bot) seenTicket(id int, user int64) {
 			}
 		})
 	}
+}
+
+// pollChanged обновляет сообщение в группе, если с идеей на голосовании что-то сделали.
+func (b *Bot) pollChanged(t *storage.Ticket) {
+	if t == nil || t.Poll == nil {
+		return
+	}
+	if !pollOpen(t) {
+		b.dropQueuedPoll(t.ID)
+	}
+	b.drawPoll(t)
 }
 
 // recoverTickets передаёт владельцу вопросы, на которых бота выключили, пока отвечал ИИ.
@@ -456,6 +478,7 @@ func (b *Bot) tellOwner(ctx context.Context, t *storage.Ticket, reason string) {
 		log.Printf("поддержка: ADMIN_ID не задан, %s ждёт в приложении", strings.ToLower(ticketTitle(t)))
 		return
 	}
+	b.sendShot(b.cfg.AdminID, t)
 	sc := ownerTicketScreen(t, reason)
 	b.sendKB(ctx, b.cfg.AdminID, sc.text, sc.kb)
 }
@@ -488,6 +511,9 @@ func ownerTicketScreen(t *storage.Ticket, reason string) screen {
 	if t.Kind == kindIdea && t.Status != "new" {
 		sb.WriteString(" · " + ideaStatus[t.Status])
 	}
+	if pollOpen(t) {
+		sb.WriteString(" · 🗳 " + votesWord(len(t.Poll.Votes)))
+	}
 	if t.Status == "closed" {
 		sb.WriteString(" · закрыт")
 	}
@@ -507,7 +533,7 @@ func ownerTicketScreen(t *storage.Ticket, reason string) screen {
 	}
 	for _, m := range msgs {
 		who := map[string]string{fromUser: "", fromAI: "🤖 ", fromOwner: "↩️ "}[m.From]
-		text := m.Text
+		text := msgText(m)
 		if len(msgs) > 1 {
 			text = cut(text, 600)
 		}
@@ -523,8 +549,12 @@ func ownerTicketScreen(t *storage.Ticket, reason string) screen {
 	sb.WriteString("\n\n<i>Чтобы ответить, нажми кнопку или ответь на это сообщение.</i>")
 	kb := keyboard(row(btn("💬 Ответить", ticketData("r", t.ID)), btn("✅ Закрыть", ticketData("c", t.ID))), shelf)
 	if t.Kind == kindIdea {
+		poll := btn("📣 На голосование группы", ticketData("g", t.ID))
+		if pollOpen(t) {
+			poll = btn("🗳 Закончить голосование", ticketData("e", t.ID))
+		}
 		kb = keyboard(row(btn("💬 Ответить", ticketData("r", t.ID)), btn("👍 В планы", ticketData("p", t.ID))),
-			row(btn("✅ Сделано", ticketData("d", t.ID)), btn("👎 Отклонить", ticketData("n", t.ID))), shelf)
+			row(btn("✅ Сделано", ticketData("d", t.ID)), btn("👎 Отклонить", ticketData("n", t.ID))), row(poll), shelf)
 	}
 	return screen{fit(sb.String()), kb}
 }
@@ -545,7 +575,7 @@ func (b *Bot) askScreen(kind string, anon bool) screen {
 		if anon {
 			name, toggle = "Имя бот ему не покажет, но ответ тебе перешлёт.", "🙂 Отправить с именем"
 		}
-		return screen{"💡 <b>Предложка</b>\n\nЧто добавить или изменить в боте? Напиши одним сообщением, прочитает только владелец бота. " + name,
+		return screen{"💡 <b>Предложка</b>\n\nЧто добавить или изменить в боте? Напиши одним сообщением, прочитает только владелец бота. Удачную идею он может вынести на голосование группы, без имени автора. " + name,
 			keyboard(row(btn(toggle, "t:a")), row(cancel))}
 	}
 	who := "Ответит владелец бота, ответ придёт сюда."
@@ -600,7 +630,7 @@ func (b *Bot) ticketsWhere(ok func(t *storage.Ticket) bool) (out []*storage.Tick
 
 func ticketRows(list []*storage.Ticket) (rows [][]tgbotapi.InlineKeyboardButton) {
 	for _, t := range list {
-		rows = append(rows, row(btn(cut(ticketTitle(t)+" · "+clean(t.Msgs[len(t.Msgs)-1].Text), 40), ticketData("o", t.ID))))
+		rows = append(rows, row(btn(cut(ticketTitle(t)+" · "+clean(msgText(t.Msgs[len(t.Msgs)-1])), 40), ticketData("o", t.ID))))
 	}
 	return rows
 }
@@ -629,7 +659,7 @@ func (b *Bot) cmdAsk(ctx context.Context, m *tgbotapi.Message, kind string) {
 		return
 	}
 	if text := strings.TrimSpace(m.CommandArguments()); text != "" {
-		b.submit(ctx, m, asking{kind: kind}, text)
+		b.submit(ctx, m, asking{kind: kind}, said{text: text})
 		return
 	}
 	b.setAsking(m.From.ID, asking{kind: kind})
@@ -645,10 +675,18 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 		delete(b.asking, id)
 		return false
 	}
+	msg := said{text: m.Text}
+	if n := len(m.Photo); n > 0 {
+		msg = said{m.Caption, m.Photo[n-1].FileID}
+	}
+	if a := b.albums[id]; a.album != "" && a.album == m.MediaGroupID { // остальные фото приходят отдельными сообщениями
+		b.submit(ctx, m, a, msg)
+		return true
+	}
 	a, ok := b.asking[id]
 	ok = ok && b.now().Sub(a.at) <= askingTTL
 	if r := m.ReplyToMessage; r != nil && r.From != nil && r.From.ID == b.api.Self.ID {
-		if g := ticketRefRe.FindStringSubmatch(r.Text); g != nil {
+		if g := ticketRefRe.FindStringSubmatch(r.Text + r.Caption); g != nil {
 			a, ok = asking{ticket: -1}, true // такого номера может уже не быть
 			for _, t := range b.ticketsWhere(func(t *storage.Ticket) bool { return ticketTitle(t) == g[1]+" №"+g[2] }) {
 				a.ticket = t.ID
@@ -658,18 +696,18 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 	if !ok || m.Document != nil && b.isEditorID(id) { // PDF с домашкой важнее незаконченного вопроса
 		return false
 	}
-	if m.Text == "" {
-		b.reply(m, "Сюда можно прислать только текст. Опиши словами, пожалуйста.")
+	if msg == (said{}) {
+		b.reply(m, "Сюда можно прислать текст или скриншот. Скриншот отправь как фото, а не файлом.")
 		return true
 	}
-	if b.submit(ctx, m, a, m.Text) {
+	if b.submit(ctx, m, a, msg) {
 		delete(b.asking, id)
 	}
 	return true
 }
 
 // submit отправляет обращение или ответ в нём. false — текст не подошёл, можно написать ещё раз.
-func (b *Bot) submit(ctx context.Context, m *tgbotapi.Message, a asking, text string) bool {
+func (b *Bot) submit(ctx context.Context, m *tgbotapi.Message, a asking, msg said) bool {
 	user := m.From.ID
 	fail := func(err error) bool {
 		if e, ok := err.(apiErr); ok {
@@ -682,14 +720,26 @@ func (b *Bot) submit(ctx context.Context, m *tgbotapi.Message, a asking, text st
 	}
 	var t *storage.Ticket
 	var err error
+	more := a.album != "" // об остальных фото альбома уже ответили
+	defer func() {
+		if err == nil && t != nil && m.MediaGroupID != "" {
+			if b.albums == nil {
+				b.albums = map[int64]asking{}
+			}
+			b.albums[user] = asking{ticket: t.ID, album: m.MediaGroupID}
+		}
+	}()
 	if a.ticket != 0 {
 		if t, err = b.ticket(a.ticket); err != nil {
 			return fail(err)
 		}
 		if b.isAdminID(user) && (t.UserID != user || t.Wait) {
-			_, delivered, err := b.ownerReply(a.ticket, text)
-			if err != nil {
+			var delivered bool
+			if t, delivered, err = b.ownerReply(a.ticket, msg); err != nil {
 				return fail(err)
+			}
+			if more {
+				return true
 			}
 			if delivered {
 				b.reply(m, "✅ Ответ отправлен автору.")
@@ -698,12 +748,15 @@ func (b *Bot) submit(ctx context.Context, m *tgbotapi.Message, a asking, text st
 			}
 			return true
 		}
-		t, err = b.userReply(ctx, user, a.ticket, text)
+		t, err = b.userReply(ctx, user, a.ticket, msg)
 	} else {
-		t, err = b.openTicket(ctx, a.kind, m.From, a.anon, text)
+		t, err = b.openTicket(ctx, a.kind, m.From, a.anon, msg)
 	}
 	if err != nil {
 		return fail(err)
+	}
+	if more {
+		return true
 	}
 	if !aiTurn(t) {
 		if t.Kind == kindIdea && a.ticket == 0 {
@@ -742,7 +795,8 @@ func (b *Bot) finishAnswer(ctx context.Context, m *tgbotapi.Message, id int) {
 //	t:q, t:i — задать вопрос, предложить идею; t:a — имя видно или нет; t:x — отмена
 //	t:r:№ — ответить, t:h:№ — позвать человека, t:c:№ — закрыть вопрос
 //	t:z:№ — удалить у себя, t:y:№ — да, удалить
-//	для владельца: t:l — список, t:k — архив, t:v:№ — убрать в архив, t:u:№ — вернуть, t:o:№ — открыть, t:p:№, t:d:№, t:n:№ — идея в планах, сделана, отклонена
+//	для владельца: t:l — список, t:k — архив, t:v:№ — убрать в архив, t:u:№ — вернуть, t:o:№ — открыть, t:p:№, t:d:№, t:n:№ — идея в планах, сделана, отклонена;
+//	t:g:№ — вынести на голосование? t:G:№ — вынести, t:e:№ — закончить голосование
 func (b *Bot) ticketCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc screen, answer string) {
 	user, chat := cq.From.ID, cq.Message.Chat
 	if !chat.IsPrivate() {
@@ -780,6 +834,29 @@ func (b *Bot) ticketCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (s
 		if b.isAdminID(user) {
 			return b.archiveScreen(), ""
 		}
+	case "g":
+		t, err := b.ticket(id)
+		if err != nil || !b.isAdminID(user) {
+			return failed(errNoTicket)
+		}
+		b.sendKB(ctx, chat.ID, "📣 <b>Вынести на голосование?</b> Группа увидит такой текст, без имени автора:\n\n"+esc(cut(t.Msgs[0].Text, maxPollText))+"\n\n<i>Если там есть лишнее, поправь текст в приложении: «Ещё» → «Обращения».</i>",
+			keyboard(row(btn("📣 Опубликовать", ticketData("G", id)), btn("Отмена", "t:x"))))
+		return screen{}, ""
+	case "G":
+		t, err := b.ticket(id)
+		if err != nil || !b.isAdminID(user) {
+			return failed(errNoTicket)
+		}
+		if t, err = b.publishIdea(ctx, id, user, cut(t.Msgs[0].Text, maxPollText)); err != nil {
+			return failed(err)
+		}
+		return ownerTicketScreen(t, ""), "📣 Опубликовано"
+	case "e":
+		t, err := b.closePoll(id, user)
+		if err != nil {
+			return failed(err)
+		}
+		return ownerTicketScreen(t, ""), "Голосование закончено"
 	case "v", "u":
 		t, err := b.archiveTicket(id, user, action == "v")
 		if err != nil {
@@ -791,7 +868,7 @@ func (b *Bot) ticketCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (s
 		if err != nil || !owns(t, user) {
 			return failed(errNoTicket)
 		}
-		b.sendKB(ctx, chat.ID, fmt.Sprintf("🗑 Удалить: <b>%s</b>?\n\n%s\n\nУ тебя обращение исчезнет, у владельца бота переписка останется в архиве.", ticketTitle(t), esc(cut(t.Msgs[0].Text, 300))),
+		b.sendKB(ctx, chat.ID, fmt.Sprintf("🗑 Удалить: <b>%s</b>?\n\n%s\n\nУ тебя обращение исчезнет, у владельца бота переписка останется в архиве.", ticketTitle(t), esc(cut(msgText(t.Msgs[0]), 300))),
 			keyboard(row(btn("🗑 Да, удалить", ticketData("y", id)), btn("Отмена", "t:x"))))
 		return screen{}, ""
 	case "y":
@@ -851,7 +928,7 @@ func (b *Bot) aiMessages(t *storage.Ticket) []ai.Message {
 		if m.From != fromUser {
 			role = "assistant"
 		}
-		msgs = append(msgs, ai.Message{Role: role, Content: m.Text})
+		msgs = append(msgs, ai.Message{Role: role, Content: msgText(m)})
 	}
 	return msgs
 }
@@ -879,13 +956,16 @@ func (b *Bot) aiKnowledge() string {
 ` + app + `
 ` + quiet + `
 Бот проверяет СДО примерно каждые 10 минут, поэтому новое задание появляется не сразу.
+О зачётах и экзаменах бот напоминает в чате группы за 7 дней, 3 дня и накануне.
 Дедлайны бот берёт из календаря СДО. Если преподаватель не поставил срок, задания в списке не будет.
-Личный дедлайн: /add в личке с ботом, например «/add 25.12 18:00 Физика: реферат». Дату можно писать словами: завтра, пт. Его видит только тот, кто добавил, напоминания приходят ему в личку. Изменить: /edit номер дата. Удалить: /del номер. Номера показывает /manual.
+Дедлайн можно добавить обычным сообщением боту в личку, например «в пятницу реферат по физике»: бот разберёт текст и попросит подтвердить. То же есть в приложении: «Дедлайны», «Добавить свой».
+Личный дедлайн командой: /add в личке с ботом, например «/add 25.12 18:00 Физика: реферат». Дату можно писать словами: завтра, пт. Его видит только тот, кто добавил, напоминания приходят ему в личку. Изменить: /edit номер дата. Удалить: /del номер. Номера показывает /manual.
 Общие дедлайны для всей группы добавляют владелец бота, староста и зам.
 Домашка в PDF: /files, выбрать предмет, и бот пришлёт файл в личку. Добавляют и удаляют файлы владелец бота, староста и зам. Файл до 15 МБ.
 Личные дедлайны, файлы, поддержка и предложка доступны только участникам чата группы.
 Чтобы бот мог писать в личку, нужно один раз открыть её и нажать «Старт».
 Оценки, курсы и состояние бота видит только владелец.
-Идею для бота можно отправить командой /idea, можно анонимно.
+К вопросу и идее можно приложить скриншот: он сразу уходит владельцу бота.
+Идею для бота можно отправить командой /idea, можно анонимно. Удачные идеи владелец выносит на голосование группы, без имени автора: кнопка под сообщением в группе или «Ещё», «Предложка» в приложении.
 Свой вопрос или идею можно удалить: кнопка «Удалить» под сообщением бота или в самом обращении в приложении. У владельца бота переписка останется в архиве.`
 }

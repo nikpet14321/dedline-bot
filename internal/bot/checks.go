@@ -234,6 +234,12 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 		return
 	}
 
+	if b.muted(muteNew) {
+		added = nil
+	}
+	if b.muted(muteMoved) {
+		moved = nil
+	}
 	if len(added) > compactAdded {
 		sortDeadlines(added)
 		text := fmt.Sprintf("🆕 <b>Новые задания в СДО (%d)</b>\n\n%s\n\n%s", len(added), courseSummary(added, loc), compactTail)
@@ -353,6 +359,9 @@ func (b *Bot) sendReminders(ctx context.Context) {
 	personal := map[int64][]reminderItem{}
 	b.store.Update(func(s *storage.State) {
 		shared = takeReminders(s.Deadlines, now, b.groupID() != 0 && b.quietAt(now))
+		if b.muted(muteRemind) { // отметки всё равно ставим, чтобы после включения не пришли старые
+			shared = nil
+		}
 		s.Week.Reminders += len(shared)
 		for _, it := range takeReminders(s.Personal, now, b.quietAt(now)) {
 			personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
@@ -549,7 +558,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 		return
 	}
 	// Группе — только то, что касается сегодня и завтра; полный список — владельцу.
-	if b.groupID() != 0 {
+	if b.groupID() != 0 && !b.muted(muteSchedule) {
 		if text, kb := b.scheduleGroupNotice(oldLessons, lessons); text != "" {
 			b.postGroup(ctx, text, kb)
 		}

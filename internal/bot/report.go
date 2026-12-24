@@ -24,6 +24,7 @@ const (
 func (b *Bot) housekeeping(ctx context.Context) {
 	b.touchAlive(ctx)
 	b.flushQueued(ctx)
+	b.remindExams(ctx)
 	b.maybeBackup(ctx)
 	b.maybeWeeklyReport(ctx)
 }

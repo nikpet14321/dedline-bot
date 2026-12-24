@@ -32,6 +32,8 @@ func TestReadCaption(t *testing.T) {
 	}
 }
 
+var testPNG = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+
 type filesTest struct {
 	*testing.T
 	b      *Bot
@@ -49,6 +51,11 @@ func newFilesTest(t *testing.T) *filesTest {
 		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		f := r.Form
 		call := strings.Join([]string{method, f.Get("chat_id"), f.Get("document"), f.Get("text"), f.Get("caption"), f.Get("reply_markup"), f.Get("user_id")}, "|")
+		if p := f.Get("photo"); p != "" {
+			call += "|фото " + p
+		} else if r.MultipartForm != nil && len(r.MultipartForm.File["photo"]) > 0 {
+			call += "|фото загружено"
+		}
 		if th := f.Get("message_thread_id"); th != "" {
 			call += "|тема " + th
 		}
@@ -62,10 +69,18 @@ func newFilesTest(t *testing.T) *filesTest {
 			fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"t","username":"test_bot"}}`)
 		case method == "getChatMember":
 			if s := ft.status[f.Get("user_id")]; s != "" {
-				fmt.Fprintf(w, `{"ok":true,"result":{"status":%q}}`, s)
+				fmt.Fprintf(w, `{"ok":true,"result":{"status":%q,"user":{"id":%s,"first_name":"Имя"}}}`, s, f.Get("user_id"))
 			} else {
 				fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: user not found"}`)
 			}
+		case method == "sendPhoto":
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":6,"date":0,"chat":{"id":1,"type":"private"},"photo":[{"file_id":"small"},{"file_id":"big"}]}}`)
+		case method == "getFile":
+			fmt.Fprint(w, `{"ok":true,"result":{"file_id":"big","file_path":"photos/1.jpg"}}`)
+		case strings.HasSuffix(r.URL.Path, "/photos/1.jpg"):
+			w.Write(testPNG)
+		case method == "getChatAdministrators":
+			fmt.Fprint(w, `{"ok":true,"result":[{"status":"administrator","user":{"id":77,"first_name":"Олег"}},{"status":"administrator","user":{"id":10,"first_name":"Ира"}},{"status":"administrator","user":{"id":1,"is_bot":true,"first_name":"бот"}}]}`)
 		case method == "sendMessage" || method == "sendDocument" || method == "editMessageText":
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":5,"date":0,"chat":{"id":1,"type":"private"}}}`)
 		default:
@@ -77,7 +92,7 @@ func newFilesTest(t *testing.T) *filesTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.api, b.out = api, nil
+	b.api, b.out, b.polls.off, b.fileBase = api, nil, true, srv.URL+"/file/bot%s/%s"
 	b.cfg.Editors = []int64{10, 555} // 10 — староста, 11 — обычный участник, 12 — вышел
 	b.store.Update(func(s *storage.State) {
 		s.Lessons = map[string]storage.Lesson{
