@@ -1,6 +1,6 @@
 package bot
 
-// Домашние задания в PDF. Владелец бота, староста или зам (EDITORS) присылает файл боту в личку
+// Домашние задания и материалы к экзаменам: PDF, Word, презентации и фото. Владелец бота, староста или зам (EDITORS) присылает файл боту в личку
 // и выбирает предмет, а все участники чата группы скачивают его через приложение или /files.
 // Сам файл лежит на серверах Telegram, у бота хранится только ссылка на него (file_id).
 
@@ -42,7 +42,9 @@ const (
 const filesReadOnly = "Файлы добавляют " + editorsOnly + ". Скачать домашку можно в /files."
 
 // filesHelp — подсказка для тех, кто добавляет файлы.
-const filesHelp = "Чтобы добавить домашку, пришли мне сюда, в личку, файл PDF до 15 МБ. Предмет можно написать в подписи: <code>Физика</code> или <code>Физика: ДЗ 5</code>."
+const filesHelp = "Чтобы добавить домашку, пришли мне сюда, в личку, файл до 15 МБ: PDF, Word, презентацию или фото. Предмет можно написать в подписи: <code>Физика</code> или <code>Физика: ДЗ 5</code>. Материалы к экзамену — так же: <code>Физика: билеты</code>."
+
+const fileTypes = "PDF, Word, презентации и фото"
 
 // ---------- кто может пользоваться ----------
 
@@ -291,11 +293,8 @@ func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 		}
 		b.reply(m, text)
 		return true
-	case m.Document != nil:
+	case m.Document != nil || len(m.Photo) > 0:
 		b.takeFile(m)
-		return true
-	case len(m.Photo) > 0:
-		b.reply(m, "Фото я не сохраняю, нужен файл PDF. "+filesHelp)
 		return true
 	case m.Text != "" && !m.IsCommand():
 		return b.takeSubject(m) || b.takeFreeText(ctx, m, m.Text)
@@ -303,37 +302,76 @@ func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 	return false
 }
 
-func isPDF(d *tgbotapi.Document) bool {
-	byName := strings.EqualFold(filepath.Ext(d.FileName), ".pdf")
-	switch strings.ToLower(d.MimeType) {
-	case "application/pdf":
-		return true
-	case "", "application/octet-stream": // некоторые приложения не сообщают тип
-		return byName
+const (
+	typePDF    = "pdf" // в state.json пусто: раньше других типов не было
+	typeWord   = "word"
+	typeSlides = "slides"
+	typePhoto  = "photo"
+)
+
+var typeByMIME = map[string]string{
+	"application/pdf":    typePDF,
+	"application/msword": typeWord,
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   typeWord,
+	"application/vnd.oasis.opendocument.text":                                   typeWord,
+	"application/vnd.ms-powerpoint":                                             typeSlides,
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": typeSlides,
+	"application/vnd.oasis.opendocument.presentation":                           typeSlides,
+	"image/jpeg": typePhoto, "image/png": typePhoto, "image/webp": typePhoto, "image/heic": typePhoto, "image/heif": typePhoto,
+}
+
+var typeByExt = map[string]string{
+	".pdf": typePDF, ".doc": typeWord, ".docx": typeWord, ".odt": typeWord, ".ppt": typeSlides, ".pptx": typeSlides, ".odp": typeSlides,
+	".jpg": typePhoto, ".jpeg": typePhoto, ".png": typePhoto, ".webp": typePhoto, ".heic": typePhoto, ".heif": typePhoto,
+}
+
+// docType — тип присланного файла. Пусто — такие не принимаем.
+func docType(d *tgbotapi.Document) string {
+	switch mime := strings.ToLower(d.MimeType); mime {
+	case "", "application/octet-stream", "application/zip": // некоторые приложения не знают тип, а docx и pptx внутри — zip
+		return typeByExt[strings.ToLower(filepath.Ext(d.FileName))]
+	default:
+		return typeByMIME[mime]
 	}
-	return false
+}
+
+// incoming достаёт из сообщения файл или фото. false — такой тип не принимаем.
+func incoming(m *tgbotapi.Message) (f storage.HomeworkFile, name string, ok bool) {
+	if d := m.Document; d != nil {
+		t := docType(d)
+		f = storage.HomeworkFile{FileID: d.FileID, UniqueID: d.FileUniqueID, Size: int64(d.FileSize), Type: t}
+		if t == typePDF {
+			f.Type = ""
+		}
+		return f, clean(strings.TrimSuffix(d.FileName, filepath.Ext(d.FileName))), t != ""
+	}
+	p := m.Photo[len(m.Photo)-1] // последнее — самое большое
+	return storage.HomeworkFile{FileID: p.FileID, UniqueID: p.FileUniqueID, Size: int64(p.FileSize), Type: typePhoto, Photo: true}, "", true
 }
 
 func (b *Bot) takeFile(m *tgbotapi.Message) {
-	d := m.Document
-	if !isPDF(d) {
-		b.reply(m, "Принимаю только PDF. Сохрани документ в этом формате и пришли ещё раз.")
+	f, name, ok := incoming(m)
+	if !ok {
+		b.reply(m, "Такой файл не подойдёт. Принимаю "+fileTypes+".")
 		return
 	}
-	if int64(d.FileSize) > maxFileSize {
-		b.reply(m, fmt.Sprintf("❌ Файл слишком большой: %s, а можно до %s. Сожми PDF или раздели на части.", sizeText(int64(d.FileSize)), sizeText(maxFileSize)))
+	if f.Size > maxFileSize {
+		b.reply(m, fmt.Sprintf("❌ Файл слишком большой: %s, а можно до %s. Сожми его или раздели на части.", sizeText(f.Size), sizeText(maxFileSize)))
 		return
 	}
 	subject, title := readCaption(b.fileSubjects(), m.Caption)
 	if title == "" {
-		title = clean(strings.TrimSuffix(d.FileName, filepath.Ext(d.FileName)))
-	}
-	if title == "" {
-		title = "Без названия"
+		title = name
 	}
 	now := b.now()
-	f := storage.HomeworkFile{FileID: d.FileID, UniqueID: d.FileUniqueID, Title: cut(title, maxFileTitle), Size: int64(d.FileSize),
-		Subject: subject, UserID: m.From.ID, Author: userName(m.From), At: now, Album: m.MediaGroupID}
+	noName := title == ""
+	if noName {
+		if title = "Без названия"; f.Type == typePhoto {
+			title = "Фото от " + now.Format("02.01")
+		}
+	}
+	f.Title, f.Subject, f.Exam = cut(title, maxFileTitle), subject, guessExam(m.Caption+" "+name)
+	f.UserID, f.Author, f.At, f.Album = m.From.ID, userName(m.From), now, m.MediaGroupID
 
 	var twin *storage.HomeworkFile
 	full, asked, used := false, false, int64(0)
@@ -356,13 +394,23 @@ func (b *Bot) takeFile(m *tgbotapi.Message) {
 		s.FileSeq++
 		f.ID = s.FileSeq
 		// Несколько файлов одним сообщением приходят по одному: предмет у них общий.
+		n := 0
 		for _, x := range s.Files {
 			if sameSet(x, f) {
+				if n++; n == 1 {
+					title = x.Title
+				}
+				if f.Exam == "" {
+					f.Exam = x.Exam
+				}
 				asked = asked || x.Subject == ""
 				if f.Subject == "" {
 					f.Subject = x.Subject
 				}
 			}
+		}
+		if noName && n > 0 { // подпись Telegram даёт только первому фото
+			f.Title = fmt.Sprintf("%s (%d)", cut(title, maxFileTitle-6), n+1)
 		}
 		s.Files = append(s.Files, f)
 		if f.Subject != "" {
@@ -420,14 +468,14 @@ func (b *Bot) takeSubject(m *tgbotapi.Message) bool {
 
 // ---------- экраны в личке ----------
 //
-// Данные кнопок: f:l — предметы, f:h:хеш — файлы предмета, f:g:№ — прислать файл;
+// Данные кнопок: f:l — предметы, f:h:хеш — файлы предмета, f:e и f:m:хеш — то же, но только к экзаменам, f:g:№ — прислать файл;
 // для тех, кто добавляет файлы: f:c:№ — выбрать предмет, f:s:№:хеш — поставить его, f:n:№ — вписать свой,
-// f:k:№ — вернуться к файлу, f:a:№ — сообщить группе, f:x:№ — удалить? f:X:№ — удалить.
+// f:t:№ — домашка или к экзамену, f:T:№:тип — поставить, f:k:№ — вернуться к файлу, f:a:№ — сообщить группе, f:x:№ — удалить? f:X:№ — удалить.
 
 func fileLines(set []storage.HomeworkFile) string {
 	var sb strings.Builder
 	for _, f := range set {
-		sb.WriteString("📄 " + esc(f.Title) + "\n")
+		sb.WriteString(fileEmoji(f) + " " + esc(f.Title) + "\n")
 	}
 	return sb.String()
 }
@@ -458,8 +506,12 @@ func (b *Bot) savedScreen(id int) screen {
 	if b.appEnabled() {
 		where = "в приложении на вкладке «Файлы» или " + where
 	}
-	return screen{fmt.Sprintf("✅ <b>Сохранено: %s</b>\n\n%s\nСкачать могут все участники группы: %s.", esc(set[0].Subject), fileLines(set), where),
-		keyboard(tell, row(btn("✏️ Сменить предмет", key("c")), btn("🗑 Удалить", key("x"))))}
+	kind := "📚 Домашка"
+	if set[0].Exam != "" {
+		kind = "🎓 К экзамену: " + strings.ToLower(examKind(set[0].Exam))
+	}
+	return screen{fmt.Sprintf("✅ <b>Сохранено: %s</b>\n"+kind+"\n\n%s\nСкачать могут все участники группы: %s.", esc(set[0].Subject), fileLines(set), where),
+		keyboard(tell, row(btn("🎓 Домашка или к экзамену", key("t"))), row(btn("✏️ Сменить предмет", key("c")), btn("🗑 Удалить", key("x"))))}
 }
 
 func (b *Bot) filesScreen(who int64) screen {
@@ -469,7 +521,7 @@ func (b *Bot) filesScreen(who int64) screen {
 		help = filesHelp
 	}
 	if len(files) == 0 {
-		return screen{strings.TrimSpace("📚 <b>Домашние задания</b>\n\nПока ни одного файла. " + help), nil}
+		return screen{strings.TrimSpace("📚 <b>Домашка и материалы</b>\n\nПока ни одного файла. " + help), nil}
 	}
 	count := map[string]int{}
 	var subjects []string
@@ -480,6 +532,9 @@ func (b *Bot) filesScreen(who int64) screen {
 	}
 	sort.Strings(subjects)
 	var rows [][]tgbotapi.InlineKeyboardButton
+	if n := len(b.examFiles()); n > 0 {
+		rows = append(rows, row(btn(fmt.Sprintf("🎓 К экзаменам · %d", n), "f:e")))
+	}
 	for _, s := range subjects {
 		if len(rows) == 60 {
 			break
@@ -488,7 +543,7 @@ func (b *Bot) filesScreen(who int64) screen {
 	}
 	var used int64
 	b.store.View(func(s *storage.State) { used = filesUsed(s.Files) })
-	text := "📚 <b>Домашние задания</b>\n\nВыбери предмет, и я пришлю файл сюда."
+	text := "📚 <b>Домашка и материалы</b>\n\nВыбери предмет, и я пришлю файл сюда."
 	if help != "" {
 		text += fmt.Sprintf("\n\n%s\n\nЗанято %s из %s.", help, sizeText(used), sizeText(maxFilesTotal))
 	}
@@ -504,7 +559,7 @@ func (b *Bot) subjectScreen(hash string, who int64) screen {
 		}
 		subject = f.Subject
 		if total++; total <= filesInList {
-			rows = append(rows, row(btn(cut("📄 "+f.At.In(b.cfg.Location).Format("02.01")+" · "+f.Title, 60), fmt.Sprintf("f:g:%d", f.ID))))
+			rows = append(rows, row(btn(cut(fileEmoji(f)+" "+f.At.In(b.cfg.Location).Format("02.01")+" · "+f.Title, 60), fmt.Sprintf("f:g:%d", f.ID))))
 		}
 	}
 	if total == 0 {
@@ -539,7 +594,7 @@ func (b *Bot) cmdFiles(m *tgbotapi.Message) {
 		if link := b.fileLink("files"); link != "" {
 			kb = keyboard(row(tgbotapi.NewInlineKeyboardButtonURL("📚 Открыть файлы", link)))
 		}
-		b.replyKB(m, "📚 Домашние задания — у меня в личке.", kb)
+		b.replyKB(m, "📚 Домашка и материалы к экзаменам — у меня в личке.", kb)
 		return
 	}
 	if m.From == nil {
@@ -562,6 +617,14 @@ func (b *Bot) startFiles(m *tgbotapi.Message) bool {
 		b.cmdFiles(m)
 		return true
 	}
+	if arg == "exam" {
+		if problem := b.memberProblem(m.From.ID); problem != "" {
+			b.reply(m, problem)
+		} else {
+			b.replyScreen(m, b.materialsScreen())
+		}
+		return true
+	}
 	num, found := strings.CutPrefix(arg, "f")
 	id, err := strconv.Atoi(num)
 	if !found || err != nil {
@@ -572,7 +635,11 @@ func (b *Bot) startFiles(m *tgbotapi.Message) bool {
 		return true
 	}
 	sent := false
-	for _, f := range b.fileSet(id) {
+	set := b.fileSet(id)
+	if len(set) == 0 { // ссылка из старого сообщения в группе: файл мог уйти в архив
+		set = b.archivedSet(id)
+	}
+	for _, f := range set {
 		if f.Subject == "" {
 			continue
 		}
@@ -590,10 +657,18 @@ func (b *Bot) startFiles(m *tgbotapi.Message) bool {
 
 // sendFile присылает файл в личку. Возвращает, что ответить, если не вышло.
 func (b *Bot) sendFile(chatID int64, f storage.HomeworkFile) (problem string) {
-	doc := tgbotapi.NewDocument(chatID, tgbotapi.FileID(f.FileID))
-	doc.ParseMode = tgbotapi.ModeHTML
-	doc.Caption = fmt.Sprintf("<b>%s</b>\n%s\n\nПрислал(а) %s, %s", esc(f.Subject), esc(f.Title), esc(f.Author), f.At.In(b.cfg.Location).Format("02.01.2006"))
-	_, err := b.api.Send(doc)
+	caption := fmt.Sprintf("<b>%s</b>\n%s\n\nПрислал(а) %s, %s", esc(f.Subject), esc(f.Title), esc(f.Author), f.At.In(b.cfg.Location).Format("02.01.2006"))
+	var msg tgbotapi.Chattable
+	if f.Photo {
+		p := tgbotapi.NewPhoto(chatID, tgbotapi.FileID(f.FileID))
+		p.ParseMode, p.Caption = tgbotapi.ModeHTML, caption
+		msg = p
+	} else {
+		d := tgbotapi.NewDocument(chatID, tgbotapi.FileID(f.FileID))
+		d.ParseMode, d.Caption = tgbotapi.ModeHTML, caption
+		msg = d
+	}
+	_, err := b.api.Send(msg)
 	if err == nil {
 		return ""
 	}
@@ -629,7 +704,11 @@ func (b *Bot) announceFiles(ctx context.Context, id int) (answer string) {
 	if link := b.fileLink(fmt.Sprintf("f%d", id)); link != "" {
 		kb = keyboard(row(tgbotapi.NewInlineKeyboardButtonURL("📥 Скачать", link)))
 	}
-	b.postGroup(ctx, fmt.Sprintf("📚 <b>Домашка: %s</b>\n\n%s\nПрислал(а) %s", esc(fresh[0].Subject), fileLines(fresh), esc(fresh[0].Author)), kb)
+	what := "📚 <b>Домашка"
+	if fresh[0].Exam != "" {
+		what = "🎓 <b>К экзамену"
+	}
+	b.postGroup(ctx, fmt.Sprintf(what+": %s</b>\n\n%s\nПрислал(а) %s", esc(fresh[0].Subject), fileLines(fresh), esc(fresh[0].Author)), kb)
 	if b.quietNow() {
 		return "Сейчас тихие часы. Напишу группе утром"
 	}
@@ -654,6 +733,10 @@ func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc 
 		return b.filesScreen(cq.From.ID), ""
 	case "h":
 		return b.subjectScreen(arg, cq.From.ID), ""
+	case "e":
+		return b.materialsScreen(), ""
+	case "m":
+		return b.subjectMaterials(arg), ""
 	}
 
 	id, _ := strconv.Atoi(arg)
@@ -680,6 +763,13 @@ func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc 
 		return b.pickScreen(id), ""
 	case "k":
 		return b.savedScreen(id), ""
+	case "t":
+		return examPickScreen(id, set), ""
+	case "T":
+		if err := b.setExam(set, hash); err != nil {
+			return screen{}, "Не получилось сохранить, попробуй ещё раз"
+		}
+		return b.savedScreen(id), "✅ Сохранено"
 	case "s":
 		for _, s := range b.fileSubjects() {
 			if subjectHash(s) != hash {
@@ -725,7 +815,13 @@ type fileDTO struct {
 	Author  string `json:"author"`
 	At      int64  `json:"at"`
 	Size    int64  `json:"size,omitempty"`
+	Type    string `json:"type,omitempty"` // word, slides, photo; пусто — PDF
+	Exam    string `json:"exam,omitempty"` // q, t, n; пусто — домашка
 	CanDrop bool   `json:"canDrop,omitempty"`
+}
+
+func newFileDTO(f storage.HomeworkFile, canDrop bool) fileDTO {
+	return fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, Type: f.Type, Exam: f.Exam, CanDrop: canDrop}
 }
 
 // apiFiles отдаёт все файлы, а с ?course=… — только по предмету дедлайна.
@@ -742,15 +838,17 @@ func (b *Bot) apiFiles(_ context.Context, r *http.Request, u webapp.User) (any, 
 		if course != "" && !sameSubject(course, f.Subject) {
 			continue
 		}
-		list = append(list, fileDTO{ID: f.ID, Title: f.Title, Subject: f.Subject, Author: f.Author, At: f.At.Unix(), Size: f.Size, CanDrop: b.isEditorID(u.ID)})
+		list = append(list, newFileDTO(f, b.isEditorID(u.ID)))
 	}
 	var used int64
-	b.store.View(func(s *storage.State) { used = filesUsed(s.Files) })
-	return map[string]any{"member": true, "files": list, "used": used, "limit": maxFilesTotal, "maxSize": maxFileSize}, nil
+	archive := 0
+	b.store.View(func(s *storage.State) { used, archive = filesUsed(s.Files), len(s.Semesters) })
+	return map[string]any{"member": true, "files": list, "used": used, "limit": maxFilesTotal, "maxSize": maxFileSize,
+		"exams": b.materialCounts(), "archive": archive}, nil
 }
 
-// fileFor находит файл из адреса запроса и проверяет, что человек в группе.
-func (b *Bot) fileFor(r *http.Request, u webapp.User) (storage.HomeworkFile, error) {
+// fileFor находит файл из адреса запроса и проверяет, что человек в группе. more — где ещё искать.
+func (b *Bot) fileFor(r *http.Request, u webapp.User, more ...storage.HomeworkFile) (storage.HomeworkFile, error) {
 	switch b.memberProblem(u.ID) {
 	case memberUnknown:
 		return storage.HomeworkFile{}, apiErr{http.StatusBadGateway, memberUnknown}
@@ -758,7 +856,7 @@ func (b *Bot) fileFor(r *http.Request, u webapp.User) (storage.HomeworkFile, err
 		return storage.HomeworkFile{}, apiErr{http.StatusForbidden, notMember}
 	}
 	id, _ := strconv.Atoi(r.PathValue("id"))
-	for _, f := range b.readyFiles() {
+	for _, f := range append(b.readyFiles(), more...) {
 		if f.ID == id {
 			return f, nil
 		}
@@ -767,7 +865,7 @@ func (b *Bot) fileFor(r *http.Request, u webapp.User) (storage.HomeworkFile, err
 }
 
 func (b *Bot) apiSendFile(_ context.Context, r *http.Request, u webapp.User) (any, error) {
-	f, err := b.fileFor(r, u)
+	f, err := b.fileFor(r, u, b.archivedFiles()...)
 	if err != nil {
 		return nil, err
 	}

@@ -25,7 +25,8 @@ import (
 
 const (
 	maxFreeText     = 500
-	maxParsedPerDay = 30 // разборов у одного человека в сутки
+	maxParsedPerDay = 10 // дедлайнов обычным текстом, которые ИИ разбирает одному человеку за день
+	maxAskedPerDay  = 10 // вопросов о расписании от одного человека за день
 	guessTTL        = 24 * time.Hour
 	maxGuesses      = 200
 )
@@ -81,9 +82,13 @@ var (
 
 const freeHelp = "Чтобы добавить дедлайн, напиши, что и когда сдать, например: «в пятницу реферат по физике». Вопрос о боте — /support."
 
+const askHint = "\n\nЕщё можно спросить о расписании и дедлайнах: «Когда следующая физика?» или «Что сдать на этой неделе?»"
+
 var (
 	errNoAI       = apiErr{http.StatusConflict, "Разбор текста сейчас не работает. Заполни поля сам."}
-	errAILimit    = apiErr{http.StatusTooManyRequests, "На сегодня лимит разбора текста закончился. Заполни поля сам."}
+	errParseLimit = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Обычным текстом можно добавить до %d дедлайнов в день, на сегодня всё. Дальше заполни поля сам или напиши /add.", maxParsedPerDay)}
+	errAskLimit   = apiErr{http.StatusTooManyRequests, fmt.Sprintf("Можно до %d вопросов в день, на сегодня всё. Завтра спрашивай снова.", maxAskedPerDay)}
+	errGroupLimit = apiErr{http.StatusTooManyRequests, "На сегодня закончился лимит ИИ на всю группу. Дедлайн можно добавить командой /add, пары и сроки есть в /week и /deadlines."}
 	errNoDeadline = apiErr{http.StatusUnprocessableEntity, "Не понял, что и когда сдать. Напиши срок и задание, например: «в пятницу реферат по физике»."}
 	errSecretText = apiErr{http.StatusBadRequest, "В тексте есть ссылка или длинный код, такое ИИ не отправляю. Напиши словами."}
 )
@@ -109,8 +114,9 @@ func (b *Bot) readFreeText(ctx context.Context, user int64, text string) (guess,
 		return guess{}, errSecretText
 	case !b.aiOn():
 		return guess{}, errNoAI
-	case !b.countParse(user):
-		return guess{}, errAILimit
+	}
+	if err := b.countAI(user, "", maxParsedPerDay, errParseLimit); err != nil {
+		return guess{}, err
 	}
 	subjects := b.fileSubjects()
 	answer, err := b.ai.Answer(ctx, []ai.Message{{Role: "system", Content: parsePrompt(now, subjects)}, {Role: "user", Content: text}})
@@ -143,24 +149,33 @@ func (b *Bot) checkGuess(g guess) (guess, error) {
 	return g, nil
 }
 
-// countParse учитывает обращение к ИИ. false — лимит на сегодня исчерпан: свой у человека или общий с поддержкой.
-func (b *Bot) countParse(user int64) (ok bool) {
+// countAI учитывает обращение к ИИ или говорит, какой лимит закончился: свой у человека или общий на группу.
+// У дедлайнов (kind "") и вопросов (kind "ask") счёт отдельный.
+func (b *Bot) countAI(user int64, kind string, limit int, over error) (err error) {
 	day := b.now().Format(dateKey)
 	key := day + "|" + strconv.FormatInt(user, 10)
+	if kind != "" {
+		key += "|" + kind
+	}
 	b.store.Update(func(s *storage.State) {
 		for k := range s.AIParsed {
 			if !strings.HasPrefix(k, day) {
 				delete(s.AIParsed, k)
 			}
 		}
-		if ok = s.AIParsed[key] < maxParsedPerDay && b.aiUsed(s) < b.cfg.AIDailyLimit; ok {
+		switch {
+		case s.AIParsed[key] >= limit:
+			err = over
+		case b.aiUsed(s) >= b.cfg.AIDailyLimit:
+			err = errGroupLimit
+		default:
 			s.AIParsed[key]++
 		}
 	})
-	return ok
+	return err
 }
 
-// aiUsed — сколько раз ИИ отвечал за сутки: в поддержке и при разборе дедлайнов. Вызывать под блокировкой состояния.
+// aiUsed — сколько раз ИИ отвечал за сутки: в поддержке, на вопросы о расписании и при разборе дедлайнов. Вызывать под блокировкой состояния.
 func (b *Bot) aiUsed(s *storage.State) (n int) {
 	since, day := b.now().Add(-24*time.Hour), b.now().Format(dateKey)
 	for _, t := range s.Tickets {
@@ -230,13 +245,18 @@ func (b *Bot) takeFreeText(ctx context.Context, m *tgbotapi.Message, text string
 		b.reply(m, problem)
 		return true
 	}
-	if !whenRe.MatchString(text) {
-		b.reply(m, freeHelp)
+	ask := b.aiOn() && isQuestion(text)
+	if !ask && !whenRe.MatchString(text) {
+		b.reply(m, freeHelp+askHint)
 		return true
 	}
 	run := func() {
+		if ask {
+			b.replyAsk(ctx, m, text)
+			return
+		}
 		g, err := b.readFreeText(ctx, m.From.ID, text)
-		if err == errNoAI || err == errAILimit {
+		if err == errNoAI {
 			b.reply(m, "Не получилось разобрать текст. Добавь дедлайн командой:\n\n"+addHelp)
 			return
 		}

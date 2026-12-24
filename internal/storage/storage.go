@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -90,7 +91,7 @@ type GradeItem struct {
 	Total bool   `json:"total,omitempty"`
 }
 
-// HomeworkFile — домашнее задание в PDF, присланное боту в личку. Сам файл хранит Telegram.
+// HomeworkFile — файл с домашкой или материал к экзамену, присланный боту в личку. Сам файл хранит Telegram.
 type HomeworkFile struct {
 	ID        int       `json:"id"`
 	FileID    string    `json:"file_id"`             // по нему бот пересылает файл
@@ -103,6 +104,18 @@ type HomeworkFile struct {
 	At        time.Time `json:"at"`
 	Album     string    `json:"album,omitempty"` // общий у файлов из одного сообщения
 	Announced bool      `json:"announced,omitempty"`
+	Type      string    `json:"type,omitempty"`  // word, slides или photo; пусто — PDF
+	Photo     bool      `json:"photo,omitempty"` // прислали как фото, а не файлом: Telegram отправляет их по-разному
+	Exam      string    `json:"exam,omitempty"`  // материал к экзамену: q — вопросы, t — билеты, n — конспект; пусто — домашка
+}
+
+// Semester — архив прошлого семестра: файлы и прошедшие дедлайны.
+type Semester struct {
+	ID        int            `json:"id"`
+	Title     string         `json:"title"`
+	At        time.Time      `json:"at"` // когда убрали в архив
+	Files     []HomeworkFile `json:"files,omitempty"`
+	Deadlines []Deadline     `json:"deadlines,omitempty"`
 }
 
 // Ticket — вопрос в поддержку или идея в предложку вместе с перепиской.
@@ -145,6 +158,16 @@ type Settings struct {
 	Editors *[]Editor       `json:"editors,omitempty"`
 	Quiet   *[2]int         `json:"quiet,omitempty"` // минуты от полуночи: с какого и до какого; одинаковые — выключены
 	Muted   map[string]bool `json:"muted,omitempty"` // какие сообщения не слать в группу
+}
+
+// Notify — кому и о каких общих дедлайнах напоминать в личку.
+type Notify struct {
+	On       bool            `json:"on"`
+	Marks    map[string]bool `json:"marks"`              // за сколько: "7d", "3d", "1d", "3h", "1h"
+	Some     bool            `json:"some,omitempty"`     // только выбранные предметы, а не все
+	Subjects []string        `json:"subjects,omitempty"` // выбранные предметы
+	// О чём уже напомнили: "<ключ дедлайна>|<срок>" → номер последней отметки, считая с 1.
+	Sent map[string]int `json:"sent,omitempty"`
 }
 
 // Editor — староста или зам.
@@ -221,12 +244,19 @@ type State struct {
 	// Личные дедлайны всех участников. Лежат отдельно от Deadlines, чтобы не попасть в чат группы,
 	// закреп или отчёт. Номера общие с ManualSeq.
 	Personal map[string]*Deadline `json:"personal,omitempty"`
+	// Личные уведомления об общих дедлайнах: Telegram ID → что выбрал человек.
+	Notify map[int64]*Notify `json:"notify,omitempty"`
 	// Номер последнего своего дедлайна (/add). Ключ в Deadlines и Personal — "m<номер>", ID — минус номер.
 	ManualSeq int `json:"manual_seq,omitempty"`
 
 	// Файлы с домашкой, от старых к новым, и номер последнего.
 	Files   []HomeworkFile `json:"files,omitempty"`
 	FileSeq int            `json:"file_seq,omitempty"`
+
+	// Прошедшие дедлайны этого семестра (без личных) и архив прошлых семестров, от старых к новым.
+	Past        []Deadline `json:"past,omitempty"`
+	Semesters   []Semester `json:"semesters,omitempty"`
+	SemesterSeq int        `json:"semester_seq,omitempty"`
 
 	// Поддержка и предложка, от старых к новым, последний ID и последние номера вопросов и идей.
 	Tickets    []*Ticket      `json:"tickets,omitempty"`
@@ -236,7 +266,7 @@ type State struct {
 	Settings Settings `json:"settings,omitzero"`
 	// О каких зачётах и экзаменах уже напомнили: "20261225|экзамен|Физика" → за сколько дней.
 	ExamSent map[string]int `json:"exam_sent,omitempty"`
-	// Сколько дедлайнов ИИ разобрал из обычного текста: "20261224|<ID>" → раз.
+	// Сколько дедлайнов ИИ разобрал из обычного текста и на сколько вопросов о расписании ответил: "20261224|<ID>" и "20261224|<ID>|ask" → раз.
 	AIParsed map[string]int `json:"ai_parsed,omitempty"`
 
 	// Последние сообщения бота — для ленты в приложении.
@@ -305,6 +335,9 @@ func (s *State) init() {
 	if s.Week.Errors == nil {
 		s.Week.Errors = map[string]int{}
 	}
+	if s.Notify == nil {
+		s.Notify = map[int64]*Notify{}
+	}
 	if s.ExamSent == nil {
 		s.ExamSent = map[string]int{}
 	}
@@ -332,6 +365,27 @@ func (s *State) init() {
 func (s *State) NextTicketNum(kind string) int {
 	s.TicketNums[kind]++
 	return s.TicketNums[kind]
+}
+
+const maxPast = 1000 // защита от бесконечного роста state.json
+
+// KeepPast запоминает прошедший дедлайн, чтобы потом убрать его в архив семестра. СДО отдаёт прошедшие
+// до конца месяца, поэтому один и тот же может прийти сюда ещё раз.
+func (s *State) KeepPast(d Deadline) {
+	same := func(x Deadline) bool { return x.ID == d.ID && x.Time == d.Time }
+	if slices.ContainsFunc(s.Past, same) {
+		return
+	}
+	for _, x := range s.Semesters {
+		if slices.ContainsFunc(x.Deadlines, same) {
+			return
+		}
+	}
+	d.Sent = nil
+	s.Past = append(s.Past, d)
+	if n := len(s.Past) - maxPast; n > 0 {
+		s.Past = slices.Delete(s.Past, 0, n)
+	}
 }
 
 // View даёт прочитать состояние под блокировкой (ничего не сохраняет).

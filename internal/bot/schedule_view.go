@@ -15,6 +15,9 @@ var pairStarts = map[string]int{
 	"09:00": 1, "10:40": 2, "12:40": 3, "14:20": 4, "16:20": 5, "18:00": 6, "19:40": 7,
 }
 
+// minGap — с какого перерыва между парами считаем его окном. Обычные перерывы короче.
+const minGap = time.Hour
+
 type lessonType struct {
 	emoji string
 	name  string
@@ -197,7 +200,7 @@ func dayView(occ []schedule.Occurrence, day, now time.Time, weekTitle string) st
 	for i, b := range blocks {
 		total += b.count()
 		if i > 0 {
-			if gap := b.start.Sub(blocks[i-1].end); gap >= time.Hour {
+			if gap := b.start.Sub(blocks[i-1].end); gap >= minGap {
 				fmt.Fprintf(&sb, "\n\n☕ <i>окно %s–%s</i>", blocks[i-1].end.Format("15:04"), b.start.Format("15:04"))
 			}
 		}
@@ -242,8 +245,12 @@ func stripTags(s string) string {
 	return s
 }
 
-// weekView — компактное расписание на неделю (/week, /nextweek).
-func weekView(lessons map[string]storage.Lesson, weeks []storage.WeekMark, monday, now time.Time, loc *time.Location) string {
+// packed — плотный день: пары и дедлайны совпали. Дедлайн весит как две пары: 4 пары и дедлайн или 2 пары и два дедлайна.
+// То же правило в app.js (packed).
+func packed(pairs, due int) bool { return pairs > 0 && due > 0 && pairs+2*due >= 6 }
+
+// weekView — компактное расписание на неделю (/week, /nextweek). ds — дедлайны, чтобы показать их рядом с парами.
+func weekView(lessons map[string]storage.Lesson, weeks []storage.WeekMark, monday, now time.Time, loc *time.Location, ds []*storage.Deadline) string {
 	sunday := monday.AddDate(0, 0, 6)
 	var sb strings.Builder
 	if monday.Month() == sunday.Month() {
@@ -255,23 +262,45 @@ func weekView(lessons map[string]storage.Lesson, weeks []storage.WeekMark, monda
 		sb.WriteString("\n<i>" + esc(wt) + "</i>")
 	}
 
-	total := 0
+	due := map[string]int{}
+	for _, d := range ds {
+		due[time.Unix(d.Time, 0).In(loc).Format(dateKey)]++
+	}
+	total, gaps, gapTime := 0, 0, time.Duration(0)
 	for i := 0; i < 7; i++ {
 		day := monday.AddDate(0, 0, i)
 		occ := schedule.LessonsOn(lessons, day, loc)
-		if len(occ) == 0 && (day.Weekday() == time.Saturday || day.Weekday() == time.Sunday) {
+		n := due[day.Format(dateKey)]
+		if n == 0 && len(occ) == 0 && (day.Weekday() == time.Saturday || day.Weekday() == time.Sunday) {
 			continue
 		}
 		fmt.Fprintf(&sb, "\n\n<b>%s, %s</b>", capitalize(weekdayShort[day.Weekday()]), day.Format("02.01"))
 		if rel := relDay(day, now); rel == "сегодня" {
 			sb.WriteString(" · сегодня")
 		}
+		blocks, pairs := buildBlocks(occ), 0
+		for _, b := range blocks {
+			pairs += b.count()
+		}
+		total += pairs
+		if packed(pairs, n) {
+			sb.WriteString(" · 🔥 плотный день")
+		}
+		if n > 0 {
+			fmt.Fprintf(&sb, "\n📌 сдать: %d %s", n, plural(n, "дедлайн", "дедлайна", "дедлайнов"))
+		}
 		if len(occ) == 0 {
 			sb.WriteString("\n😴 пар нет")
 			continue
 		}
-		for _, b := range buildBlocks(occ) {
-			total += b.count()
+		for i, b := range blocks {
+			if i > 0 {
+				if gap := b.start.Sub(blocks[i-1].end); gap >= minGap {
+					gaps++
+					gapTime += gap
+					fmt.Fprintf(&sb, "\n☕ <i>окно %s–%s</i>", blocks[i-1].end.Format("15:04"), b.start.Format("15:04"))
+				}
+			}
 			for _, l := range b.lessons {
 				t, title := splitType(l)
 				num := b.pairsLabel(true)
@@ -293,7 +322,11 @@ func weekView(lessons map[string]storage.Lesson, weeks []storage.WeekMark, monda
 	if total == 0 {
 		sb.WriteString("\n\n😴 На этой неделе пар нет")
 	} else {
-		fmt.Fprintf(&sb, "\n\n<i>Всего %d %s</i>", total, plural(total, "пара", "пары", "пар"))
+		fmt.Fprintf(&sb, "\n\n<i>Всего %d %s", total, plural(total, "пара", "пары", "пар"))
+		if gaps > 0 {
+			fmt.Fprintf(&sb, ", %d %s (%s)", gaps, plural(gaps, "окно", "окна", "окон"), humanLeft(gapTime))
+		}
+		sb.WriteString("</i>")
 	}
 	return sb.String()
 }

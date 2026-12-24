@@ -25,6 +25,7 @@ import (
 //	sh:12       — сделать личный дедлайн №12 общим
 //	t:…         — поддержка и предложка (см. support.go)
 //	f:…         — файлы с домашкой, см. files.go
+//	n:…         — личные уведомления, см. notify.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
 
@@ -173,7 +174,7 @@ func menuKeyboard(admin, private bool) *tgbotapi.InlineKeyboardMarkup {
 		row(btn("🎓 Зачёты и экзамены", "ex")),
 	}
 	if private {
-		rows = append(rows, row(btn("🛟 Поддержка", "t:q"), btn("💡 Предложить идею", "t:i")))
+		rows = append(rows, row(btn("🔔 Напоминать мне в личку", "n:home")), row(btn("🛟 Поддержка", "t:q"), btn("💡 Предложить идею", "t:i")))
 	}
 	if admin {
 		rows = append(rows, row(btn("📊 Статус", "st"), btn("🔄 Проверить", "chk")), row(btn("📥 Обращения", "t:l")))
@@ -188,14 +189,15 @@ func (b *Bot) dayScreen(day time.Time) screen {
 	return screen{b.lessonsText(day), dayKeyboard(day, now)}
 }
 
-func (b *Bot) weekScreen(monday time.Time) screen {
+// weekScreen — неделя с парами и дедлайнами. who — чьи личные дедлайны добавить (см. viewer).
+func (b *Bot) weekScreen(monday time.Time, who int64) screen {
 	lessons, weeks := b.scheduleData()
 	now := time.Now().In(b.cfg.Location)
 	kb := weekKeyboard(monday, now)
 	if len(lessons) == 0 {
 		return screen{noSchedule, kb}
 	}
-	return screen{weekView(lessons, weeks, monday, now, b.cfg.Location), kb}
+	return screen{weekView(lessons, weeks, monday, now, b.cfg.Location, append(b.futureDeadlines(), b.personalDeadlines(who)...)), kb}
 }
 
 // currentWeekMonday — понедельник «текущей» недели; в воскресенье это уже следующая.
@@ -271,7 +273,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 	case data == "d:tomorrow":
 		sc = b.dayScreen(now.AddDate(0, 0, 1))
 	case data == "w:this":
-		sc = b.weekScreen(b.currentWeekMonday(0))
+		sc = b.weekScreen(b.currentWeekMonday(0), viewer(cq.Message.Chat, cq.From))
 	case strings.HasPrefix(data, "d:"):
 		day, err := time.ParseInLocation(dateKey, strings.TrimPrefix(data, "d:"), loc)
 		if err != nil {
@@ -283,7 +285,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		if err != nil {
 			return
 		}
-		sc = b.weekScreen(mondayOf(day))
+		sc = b.weekScreen(mondayOf(day), viewer(cq.Message.Chat, cq.From))
 	case data == "dl":
 		sc = b.deadlinesScreen(viewer(cq.Message.Chat, cq.From))
 	case data == "ex":
@@ -318,6 +320,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 	case strings.HasPrefix(data, "v:"):
 		answer = cut(b.voteCallback(cq), 190)
 		return
+	case strings.HasPrefix(data, "n:"):
+		if sc, answer = b.notifyCallback(cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
 	case strings.HasPrefix(data, "g:"):
 		if sc, answer = b.guessCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)

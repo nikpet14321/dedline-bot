@@ -121,6 +121,7 @@ func (b *Bot) examsText() string {
 
 func (b *Bot) examsScreen() screen {
 	return screen{b.examsText(), keyboard(
+		b.materialsButton(len(b.examFiles()) > 0),
 		row(btn("🔄 Обновить", "ex"), btn("📋 Дедлайны", "dl")),
 		row(btn("📅 Неделя", "w:this"), btn("☰ Меню", "menu")),
 	)}
@@ -189,7 +190,7 @@ func (b *Bot) remindExams(ctx context.Context) {
 	}
 	var sb strings.Builder
 	sb.WriteString("🎓 <b>Скоро зачёты и экзамены</b>\n")
-	lastDay := ""
+	lastDay, has := "", false // has — к какому-то из этих экзаменов есть материалы
 	for _, bl := range due {
 		if day := bl.start.Format(dateKey); day != lastDay {
 			lastDay = day
@@ -201,9 +202,11 @@ func (b *Bot) remindExams(ctx context.Context) {
 		}
 		for _, l := range bl.lessons {
 			sb.WriteString(controlLine(l, bl.start) + "\n")
+			_, title := splitType(l)
+			has = has || b.countMaterials(title) > 0
 		}
 	}
-	b.sendGroupKB(ctx, sb.String(), keyboard(row(btn("🎓 Все зачёты и экзамены", "ex"))))
+	b.sendGroupKB(ctx, sb.String(), keyboard(b.materialsButton(has), row(btn("🎓 Все зачёты и экзамены", "ex"))))
 }
 
 // controlLine — «📝 09:00 · Экзамен — Физика» и вторая строка: где и у кого.

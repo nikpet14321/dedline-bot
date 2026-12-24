@@ -222,6 +222,9 @@ a { color: var(--link); }
 .wk .r { display: grid; grid-template-columns: 44px 8px minmax(0, 1fr) auto; gap: 8px; font-size: 14.5px; padding: 3px 0; align-items: baseline; }
 .wk .r i { width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
 .wk .r em { font-style: normal; color: var(--muted); font-size: 13px; max-width: 100px; text-align: right; }
+.wk .gap { font-size: 13px; color: var(--muted); padding: 1px 0 1px 68px; }
+.wk .load { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 14px; color: var(--hot); margin-bottom: 4px; }
+.wk .tight { padding: 1px 9px; border-radius: 10px; font-size: 13px; font-weight: 650; background: color-mix(in srgb, var(--hot) 13%, transparent); }
 .wk .gs { display: block; font-size: 13px; }
 .wk .control { color: var(--control); font-weight: 650; }
 
@@ -230,7 +233,13 @@ a { color: var(--link); }
 .count b { display: block; font-size: 100px; line-height: .92; font-weight: 850; letter-spacing: -.05em; }
 .count p { font-size: 20px; font-weight: 700; margin-top: 8px; }
 .count small { font-size: 14.5px; color: var(--muted); }
-.exam { padding: 14px 16px; }
+.exam { display: block; width: 100%; padding: 14px 16px; }
+.exam:active { background: var(--soft); }
+.exam .mats { display: flex; align-items: center; gap: 5px; margin-top: 5px; color: var(--link); }
+.exam .mats:empty { display: none; }
+.seg.kinds { margin: 12px 0; background: var(--soft); border: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.seg.kinds button { font-size: 14px; padding: 9px 2px; }
+.newsem { margin-top: 16px; }
 .exam .kind { font-size: 14px; font-weight: 650; color: var(--control); }
 .exam.consult .kind { color: var(--muted); }
 .exam h3 { font-size: 16.5px; line-height: 1.28; font-weight: 650; margin: 1px 0 3px; }
@@ -334,6 +343,13 @@ details[open] > summary svg { transform: rotate(90deg); }
 .msg small { display: block; font-size: 13px; color: var(--muted); margin-bottom: 2px; }
 .msg p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .after { margin-top: 8px; }
+/* вопросы ИИ и личные уведомления */
+.talk:empty { display: none; }
+.quick.asks { margin-top: 16px; }
+.quick.marks button { min-height: 44px; padding: 8px 16px; border-radius: 22px; }
+.quick.marks [aria-pressed="true"] { background: var(--act); color: var(--on-act); font-weight: 650; }
+section > .warn { margin: 12px 0 0; }
+section + .note.bar { margin-top: 16px; }
 .ticket { overflow-anchor: none; } /* прокрутку при новых сообщениях правит app.js */
 
 /* ---------- оформление ---------- */

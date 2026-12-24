@@ -172,7 +172,8 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
 		tgbotapi.BotCommand{Command: "add", Description: "Добавить личный дедлайн"},
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
-		tgbotapi.BotCommand{Command: "files", Description: "Домашние задания в PDF"},
+		tgbotapi.BotCommand{Command: "notify", Description: "Напоминания о дедлайнах в личку"},
+		tgbotapi.BotCommand{Command: "files", Description: "Домашка и материалы к экзаменам"},
 		tgbotapi.BotCommand{Command: "support", Description: "Задать вопрос о боте"},
 		tgbotapi.BotCommand{Command: "idea", Description: "Предложить идею для бота"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
@@ -421,6 +422,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdEdit(ctx, m)
 	case "del":
 		b.cmdDel(ctx, m)
+	case "notify", "remind":
+		b.cmdNotify(m)
 	case "files", "hw":
 		b.cmdFiles(m)
 	case "support", "ask":
@@ -442,9 +445,9 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		if strings.Contains(strings.ToLower(m.CommandArguments()), "след") || strings.Contains(m.CommandArguments(), "next") {
 			shift = 1
 		}
-		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(shift)))
+		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(shift), viewer(m.Chat, m.From)))
 	case "nextweek":
-		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(1)))
+		b.replyScreen(m, b.weekScreen(b.currentWeekMonday(1), viewer(m.Chat, m.From)))
 
 	case "cookie":
 		b.cmdCookie(ctx, m)
@@ -471,9 +474,10 @@ func (b *Bot) helpText(admin bool) string {
 	if b.appEnabled() {
 		appHelp = "\n/app — открыть приложение: всё то же, но нагляднее"
 	}
-	free := ""
+	free, ask := "", ""
 	if b.aiOn() {
 		free = ". Можно без команды: напиши мне в личку «в пятницу реферат по физике», и ИИ заполнит дедлайн сам (текст уйдёт внешнему сервису)"
+		ask = "\n\nО расписании и дедлайнах можно спросить обычным сообщением в личку: «Когда следующая физика?», «Что сдать на этой неделе?». Ответит ИИ, вопрос и расписание уйдут внешнему сервису."
 	}
 	t := `🤖 Бот дедлайнов РТУ МИРЭА
 
@@ -485,7 +489,8 @@ func (b *Bot) helpText(admin bool) string {
 /exams — зачёты, экзамены и сколько до сессии
 /add — добавить личный дедлайн: увидишь его только ты` + free + `
 /manual — свои дедлайны
-/files — домашние задания в PDF
+/notify — напоминания о дедлайнах группы тебе в личку: выбери предметы и за сколько
+/files — домашка и материалы к экзаменам
 /support — задать вопрос о боте
 /idea — предложить идею, можно анонимно
 /chatid — ID этого чата
@@ -493,7 +498,7 @@ func (b *Bot) helpText(admin bool) string {
 
 В чат группы приходят новые задания, переносы сроков и напоминания за 7 дней, 3 дня, 1 день, 3 часа и 1 час. О зачётах и экзаменах — за 7 дней, 3 дня и накануне.
 
-Домашку в PDF от старосты и зама скачивай через /files.
+Домашку и материалы к экзаменам от старосты и зама скачивай через /files.` + ask + `
 
 Или просто жми кнопки 👇`
 	if admin {
@@ -615,15 +620,7 @@ func (b *Bot) lessonsText(day time.Time) string {
 }
 
 // weekText — расписание на неделю; shift=0 текущая, 1 следующая. В воскресенье «текущая» — уже следующая.
-func (b *Bot) weekText(shift int) string {
-	lessons, weeks := b.scheduleData()
-	if len(lessons) == 0 {
-		return noSchedule
-	}
-	loc := b.cfg.Location
-	now := time.Now().In(loc)
-	return weekView(lessons, weeks, b.currentWeekMonday(shift), now, loc)
-}
+func (b *Bot) weekText(shift int) string { return b.weekScreen(b.currentWeekMonday(shift), 0).text }
 
 func (b *Bot) statusText() string {
 	loc := b.cfg.Location
