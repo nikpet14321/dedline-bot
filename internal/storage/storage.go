@@ -105,6 +105,30 @@ type HomeworkFile struct {
 	Announced bool      `json:"announced,omitempty"`
 }
 
+// Ticket — вопрос в поддержку или идея в предложку вместе с перепиской.
+type Ticket struct {
+	ID     int    `json:"id"`               // один счёт на все обращения, человеку не показываем
+	Num    int    `json:"num"`              // номер для человека: у вопросов и у идей свой счёт
+	Kind   string `json:"kind"`             // support или idea
+	UserID int64  `json:"user_id"`          // кому отвечать; у анонимной идеи владельцу не показываем
+	Author string `json:"author,omitempty"` // пусто — идея анонимная
+	Status string `json:"status,omitempty"` // вопрос: closed; идея: new, plan, done, no
+	Wait   bool   `json:"wait,omitempty"`   // ждёт владельца
+	Human  bool   `json:"human,omitempty"`  // вопрос передан владельцу, ИИ больше не отвечает
+	Unread bool   `json:"unread,omitempty"` // автор ещё не видел ответ
+	// Архив есть только у владельца. Удалённое автором обращение исчезает у автора и остаётся в архиве.
+	Archived bool        `json:"archived,omitempty"`
+	Deleted  bool        `json:"deleted,omitempty"`
+	Updated  time.Time   `json:"updated"`
+	Msgs     []TicketMsg `json:"msgs"`
+}
+
+type TicketMsg struct {
+	From string    `json:"from"` // user, ai или owner
+	Text string    `json:"text"` // обычный текст, не HTML
+	At   time.Time `json:"at"`
+}
+
 // QueuedMsg — сообщение в группу, отложенное до конца тихих часов.
 type QueuedMsg struct {
 	Text string          `json:"text"`
@@ -172,6 +196,11 @@ type State struct {
 	Files   []HomeworkFile `json:"files,omitempty"`
 	FileSeq int            `json:"file_seq,omitempty"`
 
+	// Поддержка и предложка, от старых к новым, последний ID и последние номера вопросов и идей.
+	Tickets    []*Ticket      `json:"tickets,omitempty"`
+	TicketSeq  int            `json:"ticket_seq,omitempty"`
+	TicketNums map[string]int `json:"ticket_nums,omitempty"`
+
 	// Последние сообщения бота — для ленты в приложении.
 	Feed []FeedItem `json:"feed,omitempty"`
 	// Адрес приложения, на который сейчас настроена кнопка меню бота.
@@ -238,6 +267,14 @@ func (s *State) init() {
 	if s.Week.Errors == nil {
 		s.Week.Errors = map[string]int{}
 	}
+	if s.TicketNums == nil {
+		s.TicketNums = map[string]int{}
+	}
+	for _, t := range s.Tickets {
+		if t.Num == 0 { // раньше счёт был общий
+			t.Num = s.NextTicketNum(t.Kind)
+		}
+	}
 	for _, m := range []map[string]*Deadline{s.Deadlines, s.Personal} {
 		for _, d := range m {
 			if d.Sent == nil {
@@ -245,6 +282,12 @@ func (s *State) init() {
 			}
 		}
 	}
+}
+
+// NextTicketNum выдаёт следующий номер вопроса или идеи.
+func (s *State) NextTicketNum(kind string) int {
+	s.TicketNums[kind]++
+	return s.TicketNums[kind]
 }
 
 // View даёт прочитать состояние под блокировкой (ничего не сохраняет).

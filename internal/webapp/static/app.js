@@ -679,6 +679,11 @@ const PAGES = {
   look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
   own: ['Личные дедлайны', 'Видишь только ты', pageOwn],
+  support: ['Поддержка', 'Вопрос о боте', pageSupport],
+  ideas: ['Предложка', 'Идеи для бота, можно анонимно', pageIdeas],
+  ticket: ['Обращение', '', pageTicket],
+  inbox: ['Обращения', 'Вопросы и идеи группы', pageInbox],
+  archive: ['Архив', 'Убранные и удалённые авторами', pageArchive],
   about: ['О боте', 'Напоминания и команды', pageAbout],
   grades: ['Оценки', 'Из отчёта по каждому курсу', pageGrades, 'Beta'],
   courses: ['Курсы СДО', 'Задания, файлы и тесты', pageCourses],
@@ -689,14 +694,15 @@ const PAGES = {
 };
 
 const badge = (id) => PAGES[id][3] && [' ', h('span.beta', PAGES[id][3])]; // раздел ещё не доделан
-const pageRow = (id) => h('button.row', { onclick: () => openSub(id) }, h('span', PAGES[id][0], badge(id), h('small', PAGES[id][1])), icon('right', 18));
+const pageRow = (id) => h('button.row', { onclick: () => openSub(id) }, h('span', PAGES[id][0], badge(id), h('small', PAGES[id][1])), id === 'inbox' && num(S.data.inbox), icon('right', 18));
 
 function viewMore() {
   const u = S.data.user;
   return [
     h('header.head', h('h1', 'Ещё')),
     h('div.list', ['search', 'look', 'feed', 'own', 'about'].map(pageRow)),
-    u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
+    h('section', h('h2.title.bar', 'Обратная связь', num(S.data.unread)), h('div.list', ['support', 'ideas'].map(pageRow))),
+    u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['inbox', 'grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
       actionRow('Закрепить список в группе', 'Отправит новое сообщение и закрепит его', 'pin'))),
@@ -907,6 +913,171 @@ function pageLook() {
   ];
 }
 
+// ---------- поддержка и предложка ----------
+
+const IDEA = { new: 'на рассмотрении', plan: 'в планах', done: 'сделано', no: 'отклонено' };
+const ticketName = (t) => (t.kind === 'idea' ? 'Идея №' : 'Вопрос №') + t.num;
+const ticketState = (t, owner) => ticketStage(t, owner) + (t.deleted ? ' · удалено автором' : '');
+const ticketStage = (t, owner) => (t.kind === 'idea' ? IDEA[t.status] : t.status === 'closed' ? 'закрыт' : t.wait ? (owner ? 'ждёт ответа' : 'ждёт владельца') : t.msgs[t.msgs.length - 1].from === 'user' ? 'ИИ думает…' : owner ? 'отвечено' : 'есть ответ');
+// Длинная переписка открывается с конца.
+const openTicket = (t, owner) => openSub('ticket', { title: ticketName(t), id: t.id, owner }).then(() => scrollTo(0, document.body.scrollHeight));
+const num = (n) => n > 0 && h('span.num.cnt', { 'aria-label': 'новых: ' + n }, String(n));
+
+const ticketRow = (t, owner) => h('button.row', { onclick: () => openTicket(t, owner) },
+  h('span', h('span.two-lines', t.msgs[0].text), h('small', [owner && (t.author || 'аноним'), cap(ticketState(t, owner)), stamp(t.updated)].filter(Boolean).join(' · '))),
+  (owner ? t.wait : t.unread) && h('span.dot', { role: 'img', 'aria-label': owner ? 'ждёт ответа' : 'новый ответ' }), icon('right', 18));
+
+async function ticketsPage(kind, button, none) {
+  const { mine } = await page('tickets'), list = mine.filter((t) => t.kind === kind);
+  return [h('button.btn', { onclick: () => askSheet(kind) }, button),
+    list.length ? h('section', h('h2.title.bar', kind === 'idea' ? 'Твои идеи' : 'Твои вопросы'), h('div.list', list.map((t) => ticketRow(t)))) : empty(...none)];
+}
+function pageSupport() { return ticketsPage('support', 'Задать вопрос', ['Вопросов пока нет', 'Если в боте что-то непонятно или сломалось, напиши сюда.']); }
+function pageIdeas() { return ticketsPage('idea', 'Предложить идею', ['Идей пока нет', 'Расскажи, чего не хватает. Идею прочитает только владелец бота.']); }
+
+async function pageInbox() {
+  const { all } = await page('tickets'), wait = all.filter((t) => t.wait), rest = all.filter((t) => !t.wait && !t.archived), old = all.filter((t) => t.archived).length;
+  if (!all.length) return empty('Пока пусто', 'Здесь появятся вопросы в поддержку и идеи.');
+  return [wait.length ? ticketPart('Ждут тебя', wait) : h('p.note.bar', 'Всё разобрано, новых обращений нет.'), byKind(rest),
+    old > 0 && h('section', h('div.list', h('button.row', { onclick: () => openSub('archive') }, h('span', 'Архив', h('small', PAGES.archive[1])), h('span.num', String(old)), icon('right', 18))))];
+}
+const ticketPart = (title, list) => list.length > 0 && h('section', h('h2.title.bar', title), h('div.list', list.map((t) => ticketRow(t, true))));
+const byKind = (list) => [ticketPart('Идеи', list.filter((t) => t.kind === 'idea')), ticketPart('Вопросы', list.filter((t) => t.kind === 'support'))];
+
+async function pageArchive() {
+  const list = (await page('tickets')).all.filter((t) => t.archived);
+  return list.length ? byKind(list) : empty('Архив пуст', 'Сюда попадают обращения, которые ты убрал сам или удалили авторы.');
+}
+
+const textArea = (label, placeholder, max) => h('label.field', h('span', label), h('textarea', { name: 'text', required: true, rows: 4, maxlength: max, placeholder }));
+
+async function askSheet(kind) {
+  let info;
+  try { info = await page('tickets'); } catch (e) { toast(e.message, 'error'); return; }
+  const idea = kind === 'idea';
+  let anon = false;
+  const who = h('small'), say = () => { who.textContent = anon ? 'Имя не покажем, но ответ до тебя дойдёт' : 'Владелец увидит твоё имя'; };
+  say();
+  openSheet(h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    act(f.querySelector('.btn'), async () => {
+      const t = await api('tickets', { kind, anon, text: f.elements.text.value });
+      closeSheet();
+      delete S.pages.tickets;
+      if (idea) { toast('Идея отправлена, спасибо!', 'success'); await render(); return; }
+      buzz('success');
+      openTicket(t);
+    });
+  } },
+  h('h2', { id: 'sheet-title' }, idea ? 'Предложить идею' : 'Вопрос о боте'),
+  h('p.sub', idea ? 'Прочитает только владелец бота.' : info.ai ? 'Сначала ответит ИИ: текст вопроса уйдёт внешнему сервису, без имени. Не поможет – позовёшь владельца бота. Переписку он видит.' : 'Ответит владелец бота.'),
+  textArea(idea ? 'Что добавить или изменить' : 'Что случилось или непонятно', idea ? 'Например, напоминание перед первой парой' : 'Например, не приходят напоминания', info.maxText),
+  idea && h('div.list.in', h('button.row', { type: 'button', role: 'switch', 'aria-checked': 'false', onclick: (e) => { anon = !anon; e.currentTarget.setAttribute('aria-checked', String(anon)); say(); buzz(); } }, h('span', 'Анонимно', who), h('span.switch'))),
+  !idea && h('p.note', 'Пароли и cookie сюда не пиши.'),
+  h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Отправить')));
+}
+
+const ticketOf = (info, { id, owner }) => (owner ? info.all : info.mine).find((x) => x.id === id);
+
+async function pageTicket() {
+  const arg = S.arg, { id, owner } = arg, info = await page('tickets');
+  if (!ticketOf(info, arg)) return empty('Не нашёл обращение', 'Возможно, его уже убрали из истории.');
+  const own = owner ? 'owner' : 'user', top = h('div'), bottom = h('div.after');
+
+  // send отправляет действие и сразу показывает результат, не дожидаясь следующей проверки.
+  const send = (path, body = {}) => async () => {
+    const r = await api('tickets/' + id + '/' + path, { ...body, owner }), was = S.pages.tickets || info;
+    const put = (list) => list.map((x) => (x.id === id ? { ...x, ...r, wait: r.wait, status: r.status, archived: r.archived, unread: false } : x));
+    setTickets({ ...was, rev: '', mine: put(was.mine), all: put(was.all) }); // без версии: следующая проверка возьмёт всё заново
+    if (r.noDM) toast('Ответ сохранён. В личку не дошёл, автор увидит его в приложении.', 'warning');
+    else buzz('success');
+    draw();
+  };
+  // Из архива и в архив: обращение уходит из списка, поэтому возвращаемся к нему.
+  const shelve = (path, text) => async () => { await send(path)(); toast(text, 'success'); goBack(); };
+  const confirmDelete = () => openSheet(h('h2', { id: 'sheet-title' }, 'Удалить обращение?'), h('p.sub', 'У тебя оно исчезнет вместе с перепиской. У владельца бота переписка останется в архиве.'), h('p.err', { role: 'alert' }),
+    h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
+      await api('tickets/' + id + '/delete', {});
+      const was = S.pages.tickets || info;
+      setTickets({ ...was, rev: '', mine: was.mine.filter((x) => x.id !== id), all: was.all.map((x) => (x.id === id ? { ...x, wait: false, archived: true, deleted: true } : x)) });
+      closeSheet(); toast('Обращение удалено', 'success'); goBack();
+    }) }, 'Удалить'),
+    h('button.btn.plain', { onclick: closeSheet }, 'Оставить'));
+  const button = (text, path, body) => h('button.btn.plain', { onclick: (e) => act(e.currentTarget, send(path, body)) }, text);
+  const form = h('form.talk-form', { onsubmit: (e) => {
+    e.preventDefault();
+    const box = form.elements.text, text = box.value;
+    act(form.querySelector('.btn'), async () => {
+      box.value = '';
+      try { await send('reply', { text })(); } catch (err) { box.value ||= text; throw err; }
+    });
+  } }, textArea(owner ? 'Ответ автору' : 'Написать ещё', '', info.maxText), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Отправить'));
+
+  // draw меняет только переписку и кнопки: поле с недописанным текстом и клавиатура остаются как были.
+  const draw = arg.draw = () => {
+    const t = ticketOf(S.pages.tickets || info, arg);
+    if (!t) return;
+    if (!owner && t.unread) { // ответ на экране — больше не новый
+      t.unread = false;
+      S.data.unread = Math.max(0, S.data.unread - 1);
+      api('tickets/' + id + '/seen', {}).catch(() => {});
+      drawTabs();
+    }
+    const WHO = { user: owner ? t.author || 'Аноним' : 'Ты', ai: 'ИИ', owner: owner ? 'Ты' : 'Владелец бота' };
+    const open = t.kind === 'support' && t.status !== 'closed', last = t.msgs[t.msgs.length - 1];
+    form.hidden = !!t.deleted;
+    const y = form.isConnected ? form.getBoundingClientRect().top : Infinity;
+    top.replaceChildren(...[
+      h('p.note.bar', { role: 'status' }, cap(ticketState(t, owner))),
+      h('div.talk', t.msgs.map((m) => h('article.msg' + (m.from === own ? '.own' : ''), h('small', WHO[m.from] + ' · ' + stamp(m.at)), h('p', m.text)))),
+      !owner && open && last.from === 'ai' && !t.human && h('p.note.bar', 'ИИ может ошибаться. Если не помогло, позови владельца бота.'),
+      owner && t.kind === 'idea' && h('div.seg', [['plan', 'В планы'], ['done', 'Сделано'], ['no', 'Отклонить']].map(([s, x]) =>
+        h('button', { 'aria-pressed': String(t.status === s), onclick: (e) => act(e.currentTarget, send('status', { status: s })) }, x))),
+    ].filter(Boolean));
+    bottom.replaceChildren(...[
+      open && !owner && !t.wait && info.ai && !t.human && button('Позвать человека', 'human'),
+      open && button(owner ? 'Закрыть вопрос' : 'Помогло, закрыть', 'status', { status: 'closed' }),
+      owner && h('button.btn.plain', { onclick: (e) => act(e.currentTarget, t.archived ? shelve('restore', 'Вернул из архива') : shelve('archive', 'Убрал в архив')) }, t.archived ? 'Вернуть из архива' : 'В архив'),
+      !owner && h('button.btn.danger', { onclick: confirmDelete }, t.kind === 'idea' ? 'Удалить идею' : 'Удалить вопрос'),
+    ].filter(Boolean));
+    // Новое сообщение не сдвигает поле ввода, если оно на экране.
+    if (y < innerHeight) scrollBy(0, form.getBoundingClientRect().top - y);
+  };
+  draw();
+  return h('div.ticket', top, form, bottom);
+}
+
+// setTickets запоминает список обращений и обновляет счётчики.
+function setTickets(info) {
+  S.pages.tickets = info;
+  S.data.unread = info.mine.filter((t) => t.unread).length;
+  S.data.inbox = info.all.filter((t) => t.wait).length;
+  drawTabs();
+}
+
+// live проверяет, нет ли новых сообщений: на экранах обращений раз в 3 секунды, на остальных — раз в 30, ради счётчика.
+const TICKET_PAGES = ['ticket', 'support', 'ideas', 'inbox', 'archive'];
+let liveAt = 0, liveBusy = false;
+async function live() {
+  if (liveBusy || document.hidden || !S.data || Date.now() < liveAt) return;
+  liveBusy = true;
+  const had = S.pages.tickets;
+  let pause = 30e3;
+  try {
+    const r = await api('tickets' + (had && had.rev ? '?rev=' + enc(had.rev) : ''));
+    if (TICKET_PAGES.includes(S.sub)) pause = 0;
+    if (!r.same && S.pages.tickets === had) { // иначе за это время список уже обновили
+      const counts = () => S.data.unread + '/' + S.data.inbox, was = counts();
+      setTickets(r);
+      if (S.sub === 'ticket') S.arg.draw?.();
+      else if (had && TICKET_PAGES.includes(S.sub) || S.tab === 'more' && !S.sub && counts() !== was) render();
+    }
+  } catch { pause = 15e3; } // нет связи: не долбим бота
+  liveAt = Date.now() + pause;
+  liveBusy = false;
+}
+
 // ---------- шторка и действия ----------
 
 function openSheet(...kids) {
@@ -939,13 +1110,16 @@ const TABS = [['today', 'Сегодня', viewToday], ['week', 'Расписан
 function drawTabs() {
   const nav = $('#tabs');
   if (!nav.childElementCount) { // панель создаём один раз, чтобы отметка вкладки ехала плавно
-    nav.append(h('span.ind'), ...TABS.map(([id, t, , short]) => h('button', { onclick: () => go(id), 'aria-label': short && t }, icon(id), short || t, id === 'due' && h('span.cnt', { hidden: true }))));
+    nav.append(h('span.ind'), ...TABS.map(([id, t, , short]) => h('button', { onclick: () => go(id), 'aria-label': short && t }, icon(id), short || t, (id === 'due' || id === 'more') && h('span.cnt', { hidden: true }))));
     nav.hidden = false;
   }
-  const hot = futureDeadlines().filter((d) => d.time - now() <= 86400).length, cnt = nav.querySelector('.cnt');
-  cnt.hidden = !hot;
-  cnt.textContent = hot;
-  cnt.setAttribute('aria-label', 'горит: ' + hot);
+  const hot = futureDeadlines().filter((d) => d.time - now() <= 86400).length, news = (S.data.unread || 0) + (S.data.inbox || 0);
+  nav.querySelectorAll('.cnt').forEach((cnt, i) => { // по порядку вкладок: «Дедлайны», «Ещё»
+    const [n, what] = [[hot, 'горит'], [news, 'новых']][i];
+    cnt.hidden = !n;
+    cnt.textContent = n;
+    cnt.setAttribute('aria-label', what + ': ' + n);
+  });
   nav.querySelectorAll('button').forEach((b, i) => {
     if (TABS[i][0] === S.tab) { b.setAttribute('aria-current', 'page'); nav.style.setProperty('--i', i); } else b.removeAttribute('aria-current');
   });
@@ -972,9 +1146,11 @@ function go(tab) {
   show();
 }
 function openSub(id, arg = null) {
+  if (['support', 'ideas', 'inbox', 'archive'].includes(id)) delete S.pages.tickets; // могли ответить
   S.stack.push({ sub: S.sub, arg: S.arg, y: scrollY });
   S.sub = id; S.arg = arg;
-  show();
+  liveAt = 0;
+  return show();
 }
 function goBack() {
   if ($('#sheet').open) { closeSheet(); return; }
@@ -1154,10 +1330,13 @@ async function tick(maxAge = 5 * 60e3) {
   if (S.tab !== 'more') render();
 }
 setInterval(() => tick(), 30e3);
+setInterval(live, 3e3);
 document.addEventListener('visibilitychange', () => {
   // Вернулись из чата с ботом: возможно, только что прислали файл.
   if (!document.hidden && S.data && S.tab === 'files' && !S.sub && !$('#sheet').open) { delete S.pages.files; render(); }
   tick(60e3);
+  liveAt = 0;
+  live();
 });
 
 async function start() {

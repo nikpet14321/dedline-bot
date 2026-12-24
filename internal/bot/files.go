@@ -265,10 +265,12 @@ type naming struct {
 }
 
 // handlePrivate разбирает то, что прислали в личку не командой. false — это не про файлы.
-func (b *Bot) handlePrivate(m *tgbotapi.Message) bool {
+func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 	switch {
 	case m.From == nil:
 		return false
+	case b.takeTicketText(ctx, m):
+		return true
 	case (m.Document != nil || len(m.Photo) > 0) && !b.isEditorID(m.From.ID):
 		b.reply(m, capitalize(filesReadOnly))
 		return true
@@ -678,6 +680,7 @@ func (b *Bot) fileCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc 
 		if b.naming == nil {
 			b.naming = map[int64]naming{}
 		}
+		delete(b.asking, cq.From.ID)
 		b.naming[cq.From.ID] = naming{id, b.now()}
 		return screen{"✍️ <b>Напиши название предмета</b> одним сообщением.\n\n" + fileLines(set), keyboard(row(btn("◀️ К списку предметов", fmt.Sprintf("f:c:%d", id))))}, ""
 	case "a":

@@ -42,3 +42,21 @@ func TestWebAppURL(t *testing.T) {
 		}
 	}
 }
+
+func TestAISettings(t *testing.T) {
+	t.Setenv("TELEGRAM_TOKEN", "x")
+	for _, c := range []struct {
+		url, model string
+		ok         bool
+	}{
+		{"", "", true}, {"https://api.example/v1", "m", true}, {"http://localhost:11434/v1", "m", true}, {"http://192.168.1.5:11434/v1", "m", true},
+		{"http://api.example/v1", "m", false}, {"http://8.8.8.8/v1", "m", false}, {"api.example/v1", "m", false},
+		{"https://api.example/v1", "", false}, {"", "m", false},
+	} {
+		t.Setenv("AI_URL", c.url)
+		t.Setenv("AI_MODEL", c.model)
+		if cfg, err := Load("нет-такого-файла"); (err == nil) != c.ok || c.ok && cfg.AIDailyLimit != 100 {
+			t.Errorf("%q %q: %v", c.url, c.model, err)
+		}
+	}
+}

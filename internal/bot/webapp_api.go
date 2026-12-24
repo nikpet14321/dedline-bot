@@ -103,7 +103,16 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	var dead bool
 	var checked time.Time
 	var group string
+	unread, inbox := 0, 0 // ответы, которых человек не видел, и обращения, которые ждут владельца
 	b.store.View(func(s *storage.State) {
+		for _, t := range s.Tickets {
+			if t.UserID == u.ID && t.Unread {
+				unread++
+			}
+			if t.Wait && b.isAdminID(u.ID) {
+				inbox++
+			}
+		}
 		dead, checked, group = s.SessionDead, s.LastDeadlineCheck, s.ScheduleGroupName
 	})
 	if group == "" {
@@ -115,6 +124,8 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		"days":      days,
 		"loaded":    len(lessons) > 0,
 		"user":      map[string]any{"id": u.ID, "name": u.FirstName, "admin": b.isAdminID(u.ID), "editor": b.isEditorID(u.ID)},
+		"unread":    unread,
+		"inbox":     inbox,
 		"group":     group,
 		"bot":       b.botName(),
 		"tz":        loc.String(),
@@ -690,4 +701,172 @@ func (b *Bot) apiSSO(ctx context.Context, r *http.Request, _ webapp.User) (any, 
 		return nil, apiErr{http.StatusBadRequest, "Вставь значение cookie KEYCLOAK_IDENTITY."}
 	}
 	return result(b.applySSO(ctx, value))
+}
+
+// ---------- поддержка и предложка ----------
+
+type ticketMsgDTO struct {
+	From string `json:"from"`
+	Text string `json:"text"`
+	At   int64  `json:"at"`
+}
+
+type ticketDTO struct {
+	ID       int            `json:"id"`
+	Num      int            `json:"num"`
+	Kind     string         `json:"kind"`
+	Mine     bool           `json:"mine"`
+	Author   string         `json:"author,omitempty"` // пусто — анонимно
+	Status   string         `json:"status,omitempty"`
+	Wait     bool           `json:"wait,omitempty"`
+	Human    bool           `json:"human,omitempty"`
+	Unread   bool           `json:"unread,omitempty"`
+	NoDM     bool           `json:"noDM,omitempty"`     // ответ владельца не дошёл в личку
+	Archived bool           `json:"archived,omitempty"` // это и следующее видит только владелец
+	Deleted  bool           `json:"deleted,omitempty"`
+	Updated  int64          `json:"updated"`
+	Msgs     []ticketMsgDTO `json:"msgs"`
+}
+
+func newTicketDTO(t *storage.Ticket, viewer int64) ticketDTO {
+	out := ticketDTO{ID: t.ID, Num: t.Num, Kind: t.Kind, Mine: t.UserID == viewer, Author: t.Author, Status: t.Status, Wait: t.Wait, Human: t.Human,
+		Unread: t.Unread && t.UserID == viewer, Updated: t.Updated.Unix()}
+	if t.Author == "" {
+		out.Mine = false // по этой пометке можно было бы узнать автора анонимной идеи
+	}
+	for _, m := range t.Msgs {
+		out.Msgs = append(out.Msgs, ticketMsgDTO{m.From, m.Text, m.At.Unix()})
+	}
+	return out
+}
+
+// ownerTicket — обращение глазами владельца: ещё видно, что оно в архиве или удалено автором.
+func ownerTicket(t *storage.Ticket, viewer int64) ticketDTO {
+	d := newTicketDTO(t, viewer)
+	d.Archived, d.Deleted = t.Archived, t.Deleted
+	return d
+}
+
+// apiTickets отдаёт обращения человека, а владельцу — ещё и все остальные. Открытое приложение спрашивает
+// каждые несколько секунд, поэтому присылает прошлую версию списка: если она та же, ответ короткий.
+func (b *Bot) apiTickets(_ context.Context, r *http.Request, u webapp.User) (any, error) {
+	mine, all := []ticketDTO{}, []ticketDTO{}
+	admin, rev := b.isAdminID(u.ID), ""
+	b.store.View(func(s *storage.State) {
+		if rev = ticketsRev(s, u.ID, admin); rev == r.URL.Query().Get("rev") {
+			return
+		}
+		for i := len(s.Tickets) - 1; i >= 0; i-- {
+			t := s.Tickets[i]
+			if owns(t, u.ID) {
+				d := newTicketDTO(t, u.ID)
+				d.Mine = true
+				mine = append(mine, d)
+			}
+			if admin {
+				all = append(all, ownerTicket(t, u.ID))
+			}
+		}
+	})
+	if rev == r.URL.Query().Get("rev") {
+		return map[string]any{"same": true}, nil
+	}
+	return map[string]any{"rev": rev, "mine": mine, "all": all, "ai": b.aiOn(), "maxText": maxTicketText}, nil
+}
+
+// ticketsRev — версия списка обращений, которые видит человек. Меняется от любого сообщения, статуса и прочтения.
+func ticketsRev(s *storage.State, user int64, admin bool) string {
+	n, unread, last := 0, 0, int64(0)
+	for _, t := range s.Tickets {
+		if !owns(t, user) && !admin {
+			continue
+		}
+		n++
+		if t.UserID == user && t.Unread {
+			unread++
+		}
+		last = max(last, t.Updated.UnixNano())
+	}
+	return fmt.Sprintf("%d-%d-%d", n, unread, last)
+}
+
+func (b *Bot) apiOpenTicket(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	var in struct {
+		Kind string `json:"kind"`
+		Text string `json:"text"`
+		Anon bool   `json:"anon"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	t, err := b.openTicket(ctx, in.Kind, tgUser(u), in.Anon, in.Text)
+	if err == nil {
+		t, err = b.answerTicket(ctx, t.ID)
+	}
+	return ownTicket(t, u.ID, err)
+}
+
+func ownTicket(t *storage.Ticket, user int64, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	d := newTicketDTO(t, user)
+	d.Mine = t.UserID == user
+	return d, nil
+}
+
+func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (any, error) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		return nil, apiErr{http.StatusBadRequest, "Непонятный номер обращения."}
+	}
+	var in struct {
+		Text   string `json:"text"`
+		Status string `json:"status"`
+		Owner  bool   `json:"owner"` // отвечает владелец, а не автор
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	var t *storage.Ticket
+	switch r.PathValue("do") {
+	case "reply":
+		if in.Owner {
+			if !b.isAdminID(u.ID) {
+				return nil, errNoTicket
+			}
+			t, delivered, err := b.ownerReply(id, in.Text)
+			if err != nil {
+				return nil, err
+			}
+			d := ownerTicket(t, u.ID)
+			d.NoDM = !delivered
+			return d, nil
+		}
+		if t, err = b.userReply(ctx, u.ID, id, in.Text); err == nil {
+			t, err = b.answerTicket(ctx, id)
+		}
+	case "human":
+		t, err = b.callHuman(ctx, id, func(t *storage.Ticket) bool { return owns(t, u.ID) }, "автор просит позвать человека")
+	case "status":
+		if t, err = b.setTicketStatus(id, u.ID, in.Status); err == nil && in.Owner {
+			return ownerTicket(t, u.ID), nil
+		}
+	case "delete":
+		if err := b.deleteTicket(id, u.ID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	case "archive", "restore":
+		if t, err = b.archiveTicket(id, u.ID, r.PathValue("do") == "archive"); err != nil {
+			return nil, err
+		}
+		return ownerTicket(t, u.ID), nil
+	case "seen":
+		b.seenTicket(id, u.ID)
+		return map[string]any{"ok": true}, nil
+	default:
+		return nil, apiErr{http.StatusNotFound, "Нет такого запроса."}
+	}
+	return ownTicket(t, u.ID, err)
 }

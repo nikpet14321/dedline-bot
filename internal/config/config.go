@@ -4,6 +4,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -44,6 +45,10 @@ type Config struct {
 	WebAppListen string // где слушать на этой машине (наружу выводит туннель или прокси)
 	WebAppLink   string // прямая ссылка t.me/бот/приложение для кнопки в группе (необязательно)
 
+	// ИИ для поддержки: любой сервис с API в формате OpenAI. AIURL пустой — на вопросы отвечает только владелец.
+	AIURL, AIKey, AIModel string
+	AIDailyLimit          int // сколько ответов ИИ в сутки на всех
+
 	Location *time.Location
 }
 
@@ -64,6 +69,9 @@ func Load(envFile string) (*Config, error) {
 		WebAppURL:     get("WEBAPP_URL", ""),
 		WebAppListen:  get("WEBAPP_LISTEN", "127.0.0.1:8080"),
 		WebAppLink:    get("WEBAPP_LINK", ""),
+		AIURL:         get("AI_URL", ""),
+		AIKey:         get("AI_KEY", ""),
+		AIModel:       get("AI_MODEL", ""),
 	}
 	if c.TelegramToken == "" {
 		return nil, fmt.Errorf("не задан TELEGRAM_TOKEN")
@@ -75,7 +83,19 @@ func Load(envFile string) (*Config, error) {
 		}
 	}
 
+	if err := checkAIURL(c.AIURL); err != nil {
+		return nil, fmt.Errorf("AI_URL: %w", err)
+	}
+	if (c.AIURL == "") != (c.AIModel == "") {
+		return nil, fmt.Errorf("AI_URL и AI_MODEL нужно задать вместе (или убрать оба, тогда на вопросы отвечаешь только ты)")
+	}
+
 	var err error
+	limit, err := getInt("AI_DAILY_LIMIT", 100)
+	if err != nil {
+		return nil, err
+	}
+	c.AIDailyLimit = int(limit)
 	if c.GroupChatID, err = getInt("GROUP_CHAT_ID", 0); err != nil {
 		return nil, err
 	}
@@ -128,6 +148,24 @@ func Load(envFile string) (*Config, error) {
 		return nil, fmt.Errorf("TIMEZONE: %w", err)
 	}
 	return c, nil
+}
+
+// checkAIURL требует https: иначе ключ и вопросы пойдут по сети открытым текстом.
+// Без шифрования можно только к модели на этой же машине или в домашней сети.
+func checkAIURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("нужен адрес вида https://…/v1, получено %q", v)
+	}
+	if u.Scheme == "http" && u.Hostname() != "localhost" {
+		if ip := net.ParseIP(u.Hostname()); ip == nil || !ip.IsLoopback() && !ip.IsPrivate() {
+			return fmt.Errorf("http без шифрования можно только для localhost и домашней сети, для остальных — https")
+		}
+	}
+	return nil
 }
 
 func get(key, def string) string {

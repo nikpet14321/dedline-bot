@@ -215,6 +215,9 @@ func (b *Bot) webHandler() http.Handler {
 		"GET /api/files":                 b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
 		"POST /api/files/{id}/send":      b.guard(forAll, b.apiSendFile),
 		"POST /api/files/{id}/delete":    b.guard(forAll, b.apiDeleteFile),
+		"GET /api/tickets":               b.guard(forAll, b.apiTickets),
+		"POST /api/tickets":              b.guard(forMember, b.apiOpenTicket),
+		"POST /api/tickets/{id}/{do}":    b.guard(forAll, b.apiTicketDo), // чьё обращение, проверяет сам обработчик
 		"POST /api/deadlines":            b.guard(forMember, b.apiAddDeadline),
 		"POST /api/deadlines/{n}":        b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
 		"POST /api/deadlines/{n}/delete": b.guard(forAll, b.apiDeleteDeadline),

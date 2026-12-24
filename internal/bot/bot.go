@@ -15,6 +15,7 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"dedline-bot/internal/ai"
 	"dedline-bot/internal/config"
 	"dedline-bot/internal/schedule"
 	"dedline-bot/internal/sdo"
@@ -57,6 +58,11 @@ type Bot struct {
 	members memberCache      // кто точно состоит в чате группы
 	naming  map[int64]naming // кто сейчас вписывает предмет для файла; только для цикла обновлений
 
+	ai interface { // поддержка; nil — ИИ не настроен
+		Answer(ctx context.Context, msgs []ai.Message) (string, error)
+	}
+	asking map[int64]asking // от кого бот ждёт вопрос, идею или ответ; только для цикла обновлений
+
 	pinMu sync.Mutex // закреплённое сообщение правим по одному
 
 	reloginMu   sync.Mutex // перезаход через SSO — по одному и не чаще раза в reloginEvery
@@ -94,14 +100,18 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 		client.SetSSO(ssoID)
 	}
 
-	return &Bot{
+	b := &Bot{
 		cfg:      cfg,
 		api:      api,
 		store:    store,
 		sdo:      client,
 		sched:    schedule.New(cfg.ScheduleURL, cfg.Location),
 		checkNow: make(chan struct{}, 1),
-	}, nil
+	}
+	if cfg.AIURL != "" {
+		b.ai = ai.New(cfg.AIURL, cfg.AIKey, cfg.AIModel)
+	}
+	return b, nil
 }
 
 func (b *Bot) Run(ctx context.Context) {
@@ -115,6 +125,8 @@ func (b *Bot) Run(ctx context.Context) {
 	b.setCommands()
 	b.started = b.now()
 	b.touchAlive(ctx) // если бот долго не работал — скажем об этом
+
+	b.recoverTickets(ctx)
 
 	go b.checksLoop(ctx)
 	b.startWebApp(ctx)
@@ -149,6 +161,8 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "add", Description: "Добавить личный дедлайн"},
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
 		tgbotapi.BotCommand{Command: "files", Description: "Домашние задания в PDF"},
+		tgbotapi.BotCommand{Command: "support", Description: "Задать вопрос о боте"},
+		tgbotapi.BotCommand{Command: "idea", Description: "Предложить идею для бота"},
 		tgbotapi.BotCommand{Command: "help", Description: "Что умеет бот"},
 	)
 	if b.appEnabled() {
@@ -349,7 +363,7 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 	if m.Chat.ID == b.cfg.GroupChatID && m.From != nil && (m.SenderChat == nil || m.SenderChat.ID == m.Chat.ID) {
 		b.rememberMember(m.From.ID)
 	}
-	if m.Chat.IsPrivate() && b.handlePrivate(m) {
+	if m.Chat.IsPrivate() && b.handlePrivate(ctx, m) {
 		return
 	}
 	if !m.IsCommand() {
@@ -361,7 +375,7 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 			return
 		}
 		admin := b.isAdmin(m) && m.Chat.IsPrivate()
-		b.replyMarkup(m, b.helpText(admin), b.withAppButton(menuKeyboard(admin), m.Chat.IsPrivate()))
+		b.replyMarkup(m, b.helpText(admin), b.withAppButton(menuKeyboard(admin, m.Chat.IsPrivate()), m.Chat.IsPrivate()))
 	case "app":
 		b.cmdApp(m)
 	case "myid":
@@ -382,6 +396,14 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdDel(ctx, m)
 	case "files", "hw":
 		b.cmdFiles(m)
+	case "support", "ask":
+		b.cmdAsk(ctx, m, kindSupport)
+	case "idea", "ideas":
+		b.cmdAsk(ctx, m, kindIdea)
+	case "inbox":
+		if b.isAdmin(m) && m.Chat.IsPrivate() {
+			b.replyScreen(m, b.inboxScreen())
+		}
 	case "exams", "exam", "session":
 		b.replyScreen(m, b.examsScreen())
 	case "today":
@@ -431,6 +453,8 @@ func (b *Bot) helpText(admin bool) string {
 /add — добавить личный дедлайн: увидишь его только ты
 /manual — свои дедлайны
 /files — домашние задания в PDF
+/support — задать вопрос о боте
+/idea — предложить идею, можно анонимно
 /chatid — ID этого чата
 /myid — твой Telegram ID` + appHelp + `
 
@@ -445,6 +469,7 @@ func (b *Bot) helpText(admin bool) string {
 <b>Команды владельца</b> (только в личке):
 /cookie &lt;значение&gt; — обновить сессию СДО
 /sso &lt;значение&gt; — подключить автоперезаход в СДО через SSO
+/inbox — вопросы и идеи, которые ждут ответа
 /status — состояние бота
 /pin — заново закрепить список дедлайнов в группе
 /check — проверить всё прямо сейчас`

@@ -23,6 +23,7 @@ import (
 //	st          — статус (только владелец)
 //	rm:12       — удалить свой дедлайн №12
 //	sh:12       — сделать личный дедлайн №12 общим
+//	t:…         — поддержка и предложка (см. support.go)
 //	f:…         — файлы с домашкой, см. files.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
@@ -165,14 +166,17 @@ func weekKeyboard(monday, now time.Time) *tgbotapi.InlineKeyboardMarkup {
 	)
 }
 
-func menuKeyboard(admin bool) *tgbotapi.InlineKeyboardMarkup {
+func menuKeyboard(admin, private bool) *tgbotapi.InlineKeyboardMarkup {
 	rows := [][]tgbotapi.InlineKeyboardButton{
 		row(btn("📋 Дедлайны", "dl"), btn("🗓 Сегодня", "d:today")),
 		row(btn("🗓 Завтра", "d:tomorrow"), btn("📅 Неделя", "w:this")),
 		row(btn("🎓 Зачёты и экзамены", "ex")),
 	}
+	if private {
+		rows = append(rows, row(btn("🛟 Поддержка", "t:q"), btn("💡 Предложить идею", "t:i")))
+	}
 	if admin {
-		rows = append(rows, row(btn("📊 Статус", "st"), btn("🔄 Проверить", "chk")))
+		rows = append(rows, row(btn("📊 Статус", "st"), btn("🔄 Проверить", "chk")), row(btn("📥 Обращения", "t:l")))
 	}
 	return keyboard(rows...)
 }
@@ -224,7 +228,7 @@ func (b *Bot) deadlinesScreen(who int64) screen {
 
 func (b *Bot) menuScreen(userID int64, private bool) screen {
 	admin := b.isAdminID(userID) && private
-	return screen{b.helpText(admin), menuKeyboard(admin)}
+	return screen{b.helpText(admin), menuKeyboard(admin, private)}
 }
 
 func (b *Bot) statusScreen() screen {
@@ -308,6 +312,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 			keyboard(row(btn("🗑 Удалить", fmt.Sprintf("rm:%d", n)), btn("📋 Все дедлайны", "dl")))}
 	case strings.HasPrefix(data, "f:"):
 		if sc, answer = b.fileCallback(ctx, cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
+	case strings.HasPrefix(data, "t:"):
+		if sc, answer = b.ticketCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)
 			return
 		}

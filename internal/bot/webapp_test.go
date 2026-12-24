@@ -73,7 +73,7 @@ func TestWebAccess(t *testing.T) {
 	}{
 		{"GET", "/api/state", forAll}, {"GET", "/api/schedule?from=20261222&days=7", forAll}, {"GET", "/api/feed", forAll},
 		{"GET", "/api/subjects", forAll}, {"GET", "/api/subject?title=x", forAll}, {"GET", "/api/teachers?q=x", forAll}, {"GET", "/api/teacher/0", forAll},
-		{"POST", "/api/deadlines", forMember}, {"POST", "/api/deadlines/1", forAll}, {"POST", "/api/deadlines/1/delete", forAll},
+		{"POST", "/api/deadlines", forMember}, {"GET", "/api/tickets", forAll}, {"POST", "/api/tickets", forMember}, {"POST", "/api/tickets/1/reply", forAll}, {"POST", "/api/deadlines/1", forAll}, {"POST", "/api/deadlines/1/delete", forAll},
 		{"GET", "/api/grades", forAdmin}, {"GET", "/api/courses", forAdmin}, {"GET", "/api/notifications", forAdmin},
 		{"GET", "/api/status", forAdmin}, {"GET", "/api/report", forAdmin}, {"POST", "/api/check", forAdmin},
 		{"POST", "/api/pin", forAdmin}, {"POST", "/api/cookie", forAdmin}, {"POST", "/api/sso", forAdmin},

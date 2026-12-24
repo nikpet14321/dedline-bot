@@ -73,7 +73,7 @@ func TestDayAndWeekKeyboards(t *testing.T) {
 	if got := weekRange(time.Date(2026, 12, 28, 0, 0, 0, 0, loc)); got != "28.12–03.01" {
 		t.Errorf("weekRange = %q", got)
 	}
-	checkCallbackData(t, menuKeyboard(true))
+	checkCallbackData(t, menuKeyboard(true, true))
 }
 
 func TestCourseAbbrAndButtons(t *testing.T) {
