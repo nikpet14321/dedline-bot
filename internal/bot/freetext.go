@@ -27,16 +27,20 @@ const (
 	maxFreeText     = 500
 	maxParsedPerDay = 10 // дедлайнов обычным текстом, которые ИИ разбирает одному человеку за день; владелец может поменять
 	maxAskedPerDay  = 10 // вопросов о расписании от одного человека за день; владелец может поменять
+	maxEditorPerDay = 30 // то же и фразы о сдаче у владельца, старосты и зама; владелец может поменять
 	guessTTL        = 24 * time.Hour
 	maxGuesses      = 200
 )
 
-// guess — разобранный дедлайн, который человек ещё не подтвердил.
+// guess — разобранный дедлайн или правила сдачи (rules), которые человек ещё не подтвердил.
 type guess struct {
 	user         int64
 	when         time.Time
 	course, name string
 	at           time.Time
+
+	rules []storage.Rule
+	about string // на какой вопрос опроса это ответ, см. survey.go
 }
 
 type guesses struct {
@@ -122,7 +126,7 @@ func (b *Bot) readFreeText(ctx context.Context, user int64, text string) (g gues
 	case !b.aiOn():
 		return guess{}, left, errNoAI
 	}
-	limit := b.parseLimit()
+	limit := b.parseLimitOf(user)
 	if left, err = b.countAI(user, parseKind, limit, errParseLimit(limit)); err != nil {
 		return guess{}, left, err
 	}
@@ -246,9 +250,13 @@ func (b *Bot) takeFreeText(ctx context.Context, m *tgbotapi.Message, text string
 		b.reply(m, problem)
 		return true
 	}
+	if b.aiOn() && b.isEditorID(m.From.ID) && isRule(text) {
+		b.takeRuleText(ctx, m, "", text)
+		return true
+	}
 	ask := b.aiOn() && isQuestion(text)
 	if !ask && !whenRe.MatchString(text) {
-		b.reply(m, freeHelp+askHint+b.quotaOf(m.From.ID, askKind, b.askLimit()).line()+b.quotaOf(m.From.ID, parseKind, b.parseLimit()).line())
+		b.reply(m, freeHelp+askHint+b.quotaOf(m.From.ID, askKind, b.askLimitOf(m.From.ID)).line()+b.quotaOf(m.From.ID, parseKind, b.parseLimitOf(m.From.ID)).line())
 		return true
 	}
 	run := func() {
@@ -310,7 +318,7 @@ func (b *Bot) guessCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) (sc
 	switch {
 	case action == "n":
 		return screen{"Отменил. " + freeHelp, nil}, ""
-	case !ok:
+	case !ok || g.rules != nil:
 		return screen{"Этот черновик уже не действует. Напиши дедлайн ещё раз.", nil}, ""
 	case !g.when.After(b.now()):
 		return screen{"❌ Этот срок уже прошёл.", nil}, ""
@@ -340,5 +348,5 @@ func (b *Bot) apiParseDeadline(ctx context.Context, r *http.Request, u webapp.Us
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"left": b.quotaOf(u.ID, parseKind, b.parseLimit()).left, "date": g.when.Format("2006-01-02"), "clock": g.when.Format("15:04"), "course": g.course, "name": g.name}, nil
+	return map[string]any{"left": b.quotaOf(u.ID, parseKind, b.parseLimitOf(u.ID)).left, "date": g.when.Format("2006-01-02"), "clock": g.when.Format("15:04"), "course": g.course, "name": g.name}, nil
 }

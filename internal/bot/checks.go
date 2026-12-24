@@ -244,6 +244,16 @@ func (b *Bot) checkDeadlines(ctx context.Context) {
 			}
 		}
 	})
+	b.store.View(func(*storage.State) { // дальше работаем с копиями: метки «как сдавать» обновляются при каждой записи
+		for i, d := range added {
+			c := *d
+			added[i] = &c
+		}
+		for i, m := range moved {
+			c := *m.d
+			moved[i].d = &c
+		}
+	})
 	b.clearErr(ctx, "дедлайны", true)
 
 	if firstRun {
@@ -313,12 +323,16 @@ type reminderItem struct {
 // takeReminders выбирает дедлайны, о которых пора напомнить, и отмечает это. Вызывать под блокировкой состояния.
 //
 // marks — какие отметки включены. Наступившие выключенные тоже отмечаем: иначе после включения пришли бы старые.
-// Напоминания, для которых hold вернул true (ночь), не отмечаем — они уйдут утром с актуальным «осталось».
+// Об очных работах не напоминаем, их отметки тоже ставим: метку могут поменять. Напоминания, для которых hold вернул true (ночь), не отмечаем — они уйдут утром с актуальным «осталось».
 func takeReminders(ds map[string]*storage.Deadline, marks []mark, now time.Time, hold func(key string) bool) []reminderItem {
 	var items []reminderItem
 	for _, d := range ds {
 		left := time.Unix(d.Time, 0).Sub(now)
 		if left <= 0 {
+			continue
+		}
+		if noRemind(d) {
+			markPassed(d, now)
 			continue
 		}
 		key := "" // самая «срочная» наступившая отметка из включённых
@@ -604,7 +618,7 @@ func (b *Bot) checkSchedule(ctx context.Context) {
 const (
 	compactAdded = 5 // больше стольких новых заданий за раз — сводкой
 	compactMoved = 3 // больше стольких переносов за раз — сводкой
-	compactTail  = "Все сроки — в закреплённом списке и по /deadlines."
+	compactTail  = "Все сроки — по /deadlines."
 )
 
 // courseSummary — «• Физика: 5 заданий, ближайший срок — пн 21.12 23:59» по каждому курсу.

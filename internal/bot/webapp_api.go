@@ -41,12 +41,19 @@ type deadlineDTO struct {
 	Personal bool   `json:"personal,omitempty"` // видит только этот человек
 	CanEdit  bool   `json:"canEdit,omitempty"`
 	NoDM     bool   `json:"noDM,omitempty"` // напоминания не дойдут: человек не нажал «Старт» в личке
+
+	Place     string      `json:"place,omitempty"` // как сдавать: campus, home, both; пусто — не указано
+	PlaceNote string      `json:"placeNote,omitempty"`
+	Work      string      `json:"work,omitempty"`    // вид работы: practice, control…
+	Chances   []chanceDTO `json:"chances,omitempty"` // последние пары до срока, если сдавать лично
+	NoClass   bool        `json:"noClass,omitempty"` // сдавать лично, а пар до срока больше нет
 }
 
 func (b *Bot) deadlineDTO(d *storage.Deadline, userID int64) deadlineDTO {
 	t := time.Unix(d.Time, 0).In(b.cfg.Location)
 	out := deadlineDTO{Key: strconv.FormatInt(d.ID, 10), Name: d.Name, Course: d.Course, Kind: d.Kind,
-		KindText: kindText(d.Kind), URL: d.URL, Time: d.Time, Day: t.Format(dateKey), Clock: t.Format("15:04"), AddedBy: d.AddedBy}
+		KindText: kindText(d.Kind), URL: d.URL, Time: d.Time, Day: t.Format(dateKey), Clock: t.Format("15:04"), AddedBy: d.AddedBy,
+		Place: d.Place, PlaceNote: d.PlaceNote, Work: workOf(d)}
 	if d.Kind == manualKind || d.Kind == personalKind {
 		out.N = int(-d.ID)
 		out.Personal = d.Kind == personalKind
@@ -99,6 +106,15 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		deadlines = append(deadlines, x)
 	}
 	lessons, weeks := b.scheduleData()
+	for i, d := range list {
+		if inPerson(d.Place) && d.Time > now.Unix() {
+			cs, none := lastChances(lessons, d, now, loc)
+			deadlines[i].NoClass = none
+			for _, c := range cs {
+				deadlines[i].Chances = append(deadlines[i].Chances, c.dto())
+			}
+		}
+	}
 	exams := []examDTO{}
 	for _, o := range upcomingControls(lessons, now, loc, examsHorizon) {
 		exams = append(exams, examDTO{Day: o.Start.Format(dateKey), Start: o.Start.Unix(), Clock: o.Start.Format("15:04"), lessonDTO: newLessonDTO(o.Lesson)})
@@ -144,10 +160,12 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		"examWhen":  b.examWhen(),
 		"schedDays": b.scheduleDays(),
 		"ai":        b.aiOn(),
-		"askLimit":  b.askLimit(),
-		"askLeft":   b.quotaOf(u.ID, askKind, b.askLimit()).left,
-		"saidLimit": b.parseLimit(),
-		"saidLeft":  b.quotaOf(u.ID, parseKind, b.parseLimit()).left,
+		"askLimit":  b.askLimitOf(u.ID),
+		"askLeft":   b.quotaOf(u.ID, askKind, b.askLimitOf(u.ID)).left,
+		"saidLimit": b.parseLimitOf(u.ID),
+		"saidLeft":  b.quotaOf(u.ID, parseKind, b.parseLimitOf(u.ID)).left,
+		"ruleLimit": b.editorLimit(),
+		"ruleLeft":  b.quotaOf(u.ID, ruleKind, b.editorLimit()).left,
 		"quiet":     b.quietText(),
 		"muted":     b.mutedKinds(),
 		"deadlines": deadlines,

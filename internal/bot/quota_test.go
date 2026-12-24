@@ -28,6 +28,8 @@ func TestQuota(tt *testing.T) {
 		}
 	}
 	expect(11, "10/10 10/10")
+	expect(10, "30/30 30/30") // у старосты больше
+	t.post(adminID, "settings", `{"limit":"editor","value":10}`, 200)
 
 	// Ровно на пяти приходит одно сообщение, и только этому человеку.
 	t.take()

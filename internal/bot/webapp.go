@@ -229,6 +229,10 @@ func (b *Bot) webHandler() http.Handler {
 		"POST /api/deadlines/parse":       b.guard(forMember, b.apiParseDeadline),
 		"POST /api/deadlines/{n}":         b.guard(forAll, b.apiEditDeadline), // чей дедлайн, проверяет сам обработчик
 		"POST /api/deadlines/{n}/delete":  b.guard(forAll, b.apiDeleteDeadline),
+		"GET /api/rules":                  b.guard(forMember, b.apiRules),
+		"POST /api/rules":                 b.guard(forMember, b.apiSaveRule), // менять может не каждый, проверяют сами обработчики
+		"POST /api/rules/parse":           b.guard(forMember, b.apiParseRules),
+		"POST /api/rules/confirm":         b.guard(forMember, b.apiConfirmRules),
 		"POST /api/ask":                   b.guard(forMember, b.apiAsk),
 		"GET /api/notify":                 b.guard(forMember, b.apiNotify),
 		"POST /api/notify":                b.guard(forMember, b.apiSaveNotify),

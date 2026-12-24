@@ -68,8 +68,15 @@ func deadlineLine(d *storage.Deadline, loc *time.Location, now time.Time) string
 	if d.URL != "" {
 		name = fmt.Sprintf(`<a href="%s">%s</a>`, esc(d.URL), name)
 	}
-	return fmt.Sprintf("• <b>%s</b> — %s (%s)\n   до %s · осталось %s",
+	line := fmt.Sprintf("• <b>%s</b> — %s (%s)\n   до %s · осталось %s",
 		esc(d.Course), name, kindText(d.Kind), shortDate(t), humanLeft(t.Sub(now)))
+	if p := placeOf(d.Place); p.id != "" {
+		line += "\n   " + p.icon + " " + p.title
+		if d.PlaceNote != "" {
+			line += ": " + esc(d.PlaceNote)
+		}
+	}
+	return line
 }
 
 func sortDeadlines(ds []*storage.Deadline) {
@@ -81,15 +88,18 @@ func sortDeadlines(ds []*storage.Deadline) {
 	})
 }
 
+const noDeadlines = "🎉 Ближайших дедлайнов в СДО нет."
+
 // deadlinesByDay — список для команды /deadlines, сгруппированный по дням.
 func deadlinesByDay(ds []*storage.Deadline, loc *time.Location, now time.Time) string {
 	if len(ds) == 0 {
-		return "🎉 Ближайших дедлайнов в СДО нет."
+		return noDeadlines
 	}
 	sortDeadlines(ds)
 	var b strings.Builder
 	b.WriteString("📋 <b>Дедлайны</b>\n")
 	lastDay := ""
+	known, unknown := false, false // указано ли, как сдавать
 	for _, d := range ds {
 		t := time.Unix(d.Time, 0).In(loc)
 		if day := t.Format("2006-01-02"); day != lastDay {
@@ -113,7 +123,20 @@ func deadlinesByDay(ds []*storage.Deadline, loc *time.Location, now time.Time) s
 		case personalKind:
 			b.WriteString(" 🔒")
 		}
+		if p := placeOf(d.Place); p.id != "" {
+			b.WriteString(" " + p.icon)
+			known = true
+		} else if d.Kind != personalKind {
+			unknown = true
+		}
 		b.WriteString("\n")
+	}
+	if known {
+		b.WriteString("\n<i>🏫 лично · 🏠 из дома · 🏠🏫 из дома и защита")
+		if unknown {
+			b.WriteString(" · без значка: не указано")
+		}
+		b.WriteString("</i>\n")
 	}
 	return b.String()
 }

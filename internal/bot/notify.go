@@ -81,7 +81,7 @@ func notifySentKey(key string, d *storage.Deadline) string {
 // notifyDue — номер отметки, о которой человеку пора напомнить. 0 — не пора.
 func notifyDue(n *storage.Notify, key string, d *storage.Deadline, now time.Time) int {
 	left := time.Unix(d.Time, 0).Sub(now)
-	if !n.On || left <= 0 || !wantsSubject(n, d.Course) {
+	if !n.On || left <= 0 || noRemind(d) || !wantsSubject(n, d.Course) {
 		return 0
 	}
 	if m := markReached(left, n.Marks); m > n.Sent[notifySentKey(key, d)] {
@@ -115,6 +115,10 @@ func takeNotify(n *storage.Notify, ds map[string]*storage.Deadline, now time.Tim
 		sent := notifySentKey(key, d)
 		if v := n.Sent[sent]; v > 0 && d.Time > now.Unix() {
 			live[sent] = v
+		}
+		if left := time.Unix(d.Time, 0).Sub(now); left > 0 && noRemind(d) { // если метку поменяют, старое не придёт
+			live[sent] = max(live[sent], markReached(left, n.Marks))
+			continue
 		}
 		m := notifyDue(n, key, d, now)
 		if m == 0 || quiet && !urgentReminder[reminders[m-1].key] {
@@ -236,7 +240,7 @@ func check(on bool, text string) string {
 
 func (b *Bot) notifyScreen(id int64) screen {
 	n := b.notifyOf(id)
-	text := "🔔 <b>Личные уведомления</b>\n\nНапомню тебе в личку о дедлайнах группы. Предметы и время выбираешь сам, в группе ничего не меняется."
+	text := "🔔 <b>Личные уведомления</b>\n\nНапомню тебе в личку о дедлайнах группы. Предметы и время выбираешь сам, в группе ничего не меняется. О сроках работ, которые сдают лично 🏫, не напоминаю."
 	if !n.On {
 		return screen{text + "\n\nСейчас выключены.", keyboard(row(btn("🔔 Включить", "n:on")), row(btn("☰ Меню", "menu")))}
 	}

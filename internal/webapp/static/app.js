@@ -302,7 +302,7 @@ const hasDays = (from, n, w = group) => Array.from({ length: n }, (_, i) => w.da
 // Прошлые данные на устройстве: с ними приложение открывается сразу, а свежие догружаются следом.
 // Оценки, курсы и уведомления сюда не попадают.
 // Номер в CACHE меняй, когда меняется состав state: иначе новый код получит старые данные.
-const CACHE = 'cache-4', CACHE_DAYS = 5;
+const CACHE = 'cache-5', CACHE_DAYS = 5;
 const userId = (() => { try { return JSON.parse(new URLSearchParams(initData).get('user')).id; } catch { return 0; } })();
 
 function saveCache() {
@@ -351,6 +351,7 @@ async function load() {
 // ---------- общие куски ----------
 
 const isMuted = (kind) => (S.data.muted || []).includes(kind); // владелец выключил такие сообщения в группу
+const noRemind = (d) => d.place === 'campus'; // о сроках очных работ бот не напоминает
 const marksOf = (d) => (d.personal ? S.data.reminders : S.data.marks); // отметки для группы выбирает владелец
 // Что приходит в группу в тихие часы.
 const nightNote = () => (S.data.night ? 'только за ' + S.data.night : 'ничего, всё утром');
@@ -370,7 +371,121 @@ function deadlineRow(d, withDay) {
     h('span', h('h3', d.name),
       d.course && h('p', d.course),
       h('p', withDay ? WD[wday(d.day)] + ', ' + dm(d.day) + ' в ' : 'До ', h('span.num', d.clock), d.kind === 'close' && ', тест закрывается', d.n && (d.personal ? ', личный' : ', от старосты')),
-      fuse(d)));
+      d.place && h('span.place.p-' + d.place, PLACES[d.place][0]),
+      !noRemind(d) && fuse(d)));
+}
+
+// ---------- как сдавать: лично или из дома ----------
+
+const PLACES = {
+  campus: ['Сдать лично', 'Очно'],
+  home: ['Из дома', 'Из дома'],
+  both: ['Из дома и защита', 'Дом + защита'],
+};
+const inPerson = (d) => d.place === 'campus' || d.place === 'both';
+const placeText = { campus: 'Сдать лично, на паре или консультации', home: 'Из дома: загрузить в СДО', both: 'Загрузить в СДО, а потом защитить лично' };
+
+// Блок в карточке дедлайна: как сдавать и когда последняя пара до срока.
+function placeInfo(d) {
+  const canSet = S.data.user.editor && !d.personal && d.course && d.course !== 'Своё';
+  if (!d.place && !canSet) return null;
+  return h('div.how',
+    h('p', d.place ? h('span.place.p-' + d.place, PLACES[d.place][0]) : 'Как сдавать, не указано', d.placeNote && ' ' + d.placeNote),
+    inPerson(d) && (d.chances || []).map((c) => h('p', 'Последняя пара до срока', c.sub && ' (' + c.sub + ' подгруппа)', ': ', h('b', cap(rel(c.day)) + ', ' + dm(c.day) + ' в ' + c.clock), c.room && ', ' + c.room)),
+    d.noClass && h('p.late', 'Пар до срока больше нет. Договоритесь с преподавателем заранее.'),
+    canSet && h('button.link', { onclick: () => placeSheet({ subject: d.course, work: d.work, item: d.name, place: d.place, note: d.placeNote }) }, d.place ? 'Изменить, как сдавать' : 'Указать, как сдавать'));
+}
+
+const WORKS = { practice: 'Все практические', control: 'Все контрольные', lab: 'Все лабораторные', self: 'Все самостоятельные', test: 'Все онлайн-тесты' };
+
+async function ruleSaved(r, text) {
+  S.undo = r.batch;
+  delete S.pages.rules;
+  closeSheet();
+  toast(text, 'success');
+  await refresh();
+}
+
+const pressed = (e) => { buzz(); for (const b of e.currentTarget.parentElement.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); };
+
+// x – правило из раздела (в нём есть target) или дедлайн, по которому его создают.
+function placeSheet(x) {
+  const scopes = x.target ? [] : [[true, WORKS[x.work] || 'Весь предмет'], [false, 'Только это']];
+  let place = x.place, wide = true;
+  const note = h('p.note'), say = () => {
+    note.textContent = x.target ? '' : !wide ? 'Только «' + x.item + '».' : x.work ? WORKS[x.work] + ' по этому предмету, и будущие тоже.' : 'Все работы по этому предмету, кроме онлайн-тестов.';
+  };
+  say();
+  openSheet(h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    act(f.querySelector('.btn[type=submit]'), async () => {
+      if (!place) throw new Error('Выбери, как сдавать.');
+      const to = x.target ? { work: x.work, item: x.item } : wide ? { work: x.work } : { item: x.item };
+      await ruleSaved(await api('rules', { subject: x.subject, place, note: f.elements.note.value.trim(), ...to }), 'Сохранено');
+    });
+  } },
+  h('h2', { id: 'sheet-title' }, 'Как сдавать'),
+  h('p.sub', x.subject + (x.target ? ', ' + x.target : ''), x.example && ', например «' + x.example + '»'),
+  h('div.choices', { role: 'group', 'aria-label': 'Как сдавать' }, Object.keys(PLACES).map((k) => h('button', { type: 'button', 'aria-pressed': String(k === place), onclick: (e) => { place = k; pressed(e); } }, placeText[k]))),
+  h('p.note', 'О сроках работ, которые сдают только лично, бот не напоминает.'),
+  scopes.length > 0 && h('div.seg.kinds', scopes.map(([v, t]) => h('button', { type: 'button', 'aria-pressed': String(v === wide), onclick: (e) => { wide = v; pressed(e); say(); } }, t))),
+  scopes.length > 0 && note,
+  h('label.field.gap', h('span', 'Уточнение, если нужно'), h('input', { name: 'note', maxlength: 150, value: x.note, placeholder: 'Только на консультации', autocomplete: 'off' })),
+  h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Сохранить'),
+  x.id && h('button.btn.danger', { type: 'button', onclick: () => dropRuleSheet(x) }, 'Убрать')));
+}
+
+function dropRuleSheet(x) {
+  openSheet(h('h2', { id: 'sheet-title' }, 'Убрать правило?'), h('p.sub', x.subject + ', ' + x.target + '. Метка у таких дедлайнов пропадёт.'),
+    h('p.err', { role: 'alert' }),
+    h('button.btn', { onclick: (e) => act(e.currentTarget, async () => { await ruleSaved(await api('rules', { drop: x.id }), 'Правило убрано'); }) }, 'Убрать'),
+    h('button.btn.plain', { onclick: () => placeSheet(x) }, 'Оставить'));
+}
+
+const ruleText = (r) => (r.place ? PLACES[r.place][0] : 'Не указано') + (r.note ? ': ' + r.note : '');
+
+// Своими словами: ИИ показывает, как понял, и ничего не сохраняет без «Верно».
+function ruleSaid() {
+  const quota = leftNote('rule', 'таких фраз');
+  const form = h('form.said', { onsubmit: (e) => {
+    e.preventDefault();
+    act(form.querySelector('.btn'), async () => {
+      const text = form.elements.text.value.trim();
+      if (!text) throw new Error('Напиши, как преподаватели принимают работы.');
+      let r;
+      try { r = await api('rules/parse', { text }); } catch (err) { quota.reload(); throw err; }
+      quota.set(r.left);
+      openSheet(h('h2', { id: 'sheet-title' }, 'Понял так, верно?'),
+        h('div.list.in', r.rules.map((x) => h('div.row', h('span', x.subject + ', ' + x.target, h('small', ruleText(x)))))),
+        r.unknown && h('p.warn', 'Не нашёл предмет: ' + r.unknown.join(', ')),
+        h('p.err', { role: 'alert' }),
+        h('button.btn', { onclick: (ev) => act(ev.currentTarget, async () => { await ruleSaved(await api('rules/confirm', { id: r.id }), 'Сохранено'); }) }, 'Верно'),
+        h('button.btn.plain', { onclick: closeSheet }, 'Нет, исправлю'));
+    });
+  } }, h('label.field', h('span', 'Своими словами'), h('textarea', { name: 'text', rows: 3, maxlength: 500, placeholder: 'По физике практики сдаём лично, а контрольные из дома' })),
+  h('p.err', { role: 'alert' }), h('button.btn.plain', { type: 'submit' }, 'Разобрать'),
+  h('p.note', 'Текст разберёт ИИ, это внешний сервис. Перед сохранением покажу, как он понял.'), quota.el);
+  return form;
+}
+
+async function pageRules() {
+  const d = await page('rules'), by = new Map();
+  for (const r of d.rules) by.set(r.subject, [...(by.get(r.subject) || []), r]);
+  const line = (r) => [h('span', cap(r.target), h('small', ruleText(r) + (r.by ? ' · ' + r.by + ', ' + dm(keyOf(r.at)) : '')), r.ask && r.place && h('small', 'С прошлого семестра, проверь')), d.can && icon('right', 18)];
+  const undo = S.undo;
+  return [
+    d.can && d.total > 0 && h('p.note.bar', d.wait ? 'Без ответа: ' + d.wait + ' из ' + d.total + '. Нажми на строку и выбери вариант.' : 'На все вопросы опроса есть ответ.'),
+    undo && h('section', h('button.btn.plain', { onclick: (e) => act(e.currentTarget, async () => {
+      S.undo = 0;
+      try { await api('rules', { undo }); toast('Вернул как было', 'success'); } finally { delete S.pages.rules; await refresh(); }
+    }) }, 'Отменить последнее изменение')),
+    by.size ? [...by].map(([s, list]) => h('section', h('h2.title.bar', s), h('div.list', list.map((r) => (d.can ? h('button.row', { onclick: () => placeSheet(r) }, line(r)) : h('div.row', line(r)))))))
+      : empty('Пока ничего не указано', d.can ? 'Напиши своими словами или открой любой дедлайн.' : 'Как сдавать работы, отмечают староста и зам.'),
+    d.can && d.ai && h('section', ruleSaid()),
+    S.data.user.admin && h('section', h('div.list', actionRow('Отправить опрос старосте', 'Бот пришлёт его в личку', 'rules', { send: true }))),
+    h('p.note.bar', 'Онлайн-тесты СДО сдают из дома, если не указано другое. О сроках работ, которые сдают только лично, бот не напоминает, но новые задания и переносы присылает.'),
+  ];
 }
 
 const lessonMeta = (l) => [l.location, l.teacher].filter(Boolean).join(' · ');
@@ -536,9 +651,10 @@ function weekList(days) {
 function viewDue() {
   const all = futureDeadlines();
   const courses = [...new Set(all.filter((d) => !d.n).map((d) => d.course))].sort((a, b) => a.localeCompare(b, 'ru'));
-  const chips = [['all', 'Все'], ...(all.some((d) => d.personal) ? [['own', 'Личные']] : []), ...(all.some((d) => d.n && !d.personal) ? [['shared', 'От старосты']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
+  const fits = { 'p:in': inPerson, 'p:home': (d) => d.place === 'home' || d.place === 'both' };
+  const chips = [['all', 'Все'], ...[['p:in', 'Очно'], ['p:home', 'Из дома']].filter(([k]) => all.some(fits[k])), ...(all.some((d) => d.personal) ? [['own', 'Личные']] : []), ...(all.some((d) => d.n && !d.personal) ? [['shared', 'От старосты']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
   if (!chips.some(([k]) => k === S.filter)) S.filter = 'all';
-  const list = all.filter((d) => S.filter === 'all' || (S.filter === 'own' ? d.personal : S.filter === 'shared' ? d.n && !d.personal : 'c:' + d.course === S.filter));
+  const list = all.filter((d) => S.filter === 'all' || (fits[S.filter] ? fits[S.filter](d) : S.filter === 'own' ? d.personal : S.filter === 'shared' ? d.n && !d.personal : 'c:' + d.course === S.filter));
   const groups = new Map();
   for (const d of list) groups.set(d.day, [...(groups.get(d.day) || []), d]);
   return [
@@ -568,11 +684,12 @@ function deadlineSheet(d) {
   openSheet(
     h('h2', { id: 'sheet-title' }, d.name),
     h('p.sub', [d.course, d.kindText, d.addedBy && 'добавил(а) ' + d.addedBy].filter(Boolean).join(' · ')),
-    h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), fuse(d)),
-    h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
-    h('p.note', d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : isMuted('remind') ? 'Напоминания в чат группы сейчас выключены.' : 'По этим отметкам бот напоминает в чате группы.', (d.personal || !isMuted('remind')) && S.data.quiet && ' Ночью (' + S.data.quiet + ') — ' + (d.personal ? 'только за 3 часа и за час' : nightNote()) + '.'),
+    h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), !noRemind(d) && fuse(d)),
+    placeInfo(d),
+    !noRemind(d) && h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
+    h('p.note', noRemind(d) ? 'Эту работу сдают лично, поэтому о сроке бот не напоминает.' : d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : isMuted('remind') ? 'Напоминания в чат группы сейчас выключены.' : 'По этим отметкам бот напоминает в чате группы.', (d.personal || !isMuted('remind')) && !noRemind(d) && S.data.quiet && ' Ночью (' + S.data.quiet + ') — ' + (d.personal ? 'только за 3 часа и за час' : nightNote()) + '.'),
     near,
-    !d.personal && h('button.btn.plain', { onclick: () => { closeSheet(); openSub('notify'); } }, 'Напоминать мне в личку'),
+    !d.personal && !noRemind(d) && h('button.btn.plain', { onclick: () => { closeSheet(); openSub('notify'); } }, 'Напоминать мне в личку'),
     d.url && h('button.btn', { onclick: () => openLink(d.url) }, 'Открыть в СДО'),
     d.canEdit && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
     d.canEdit && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
@@ -768,6 +885,7 @@ const PAGES = {
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
   ask: ['Спросить ИИ', 'О расписании и дедлайнах', pageAsk],
   notify: ['Личные уведомления', 'О каких дедлайнах напомнить в личку', pageNotify],
+  rules: ['Как сдавать', 'Что лично, а что из дома', pageRules],
   own: ['Личные дедлайны', 'Видишь только ты', pageOwn],
   support: ['Поддержка', 'Вопрос о боте', pageSupport],
   ideas: ['Предложка', 'Идеи для бота, можно анонимно', pageIdeas],
@@ -794,7 +912,7 @@ function viewMore() {
   const u = S.data.user;
   return [
     h('header.head', h('h1', 'Ещё')),
-    h('div.list', ['search', S.data.ai && 'ask', 'notify', 'own', 'feed', 'look', 'about'].filter(Boolean).map(pageRow)),
+    h('div.list', ['search', S.data.ai && 'ask', 'rules', 'notify', 'own', 'feed', 'look', 'about'].filter(Boolean).map(pageRow)),
     h('section', h('h2.title.bar', 'Обратная связь', num(S.data.unread)), h('div.list', ['support', 'ideas'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['inbox', 'settings', 'newsem', 'grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
@@ -805,11 +923,11 @@ function viewMore() {
   ];
 }
 
-const actionRow = (title, text, path) => h('button.row', { onclick: (e) => {
+const actionRow = (title, text, path, body = {}) => h('button.row', { onclick: (e) => {
   const b = e.currentTarget;
   if (b.disabled) return;
   b.disabled = true;
-  api(path, {}).then((r) => toast(rich(r.html).textContent, 'success'), (err) => toast(err.message, 'error')).finally(() => { b.disabled = false; S.pages = {}; });
+  api(path, body).then((r) => toast(r.text || rich(r.html).textContent, 'success'), (err) => toast(err.message, 'error')).finally(() => { b.disabled = false; S.pages = {}; });
 } }, h('span', title, h('small', text)));
 
 async function copy(text) {
@@ -962,7 +1080,7 @@ async function pageNotify() {
     d.on && h('section', h('h2.title.bar', 'Предметы'), h('div.list', switchRow('Все предметы', 'И новые, когда появятся', d.all, save({ all: !d.all })),
       !d.all && d.subjects.map((s) => switchRow(s.title, '', s.on, save({ subject: s.name, set: !s.on })))),
       !d.all && !d.subjects.some((s) => s.on) && h('p.warn', 'Не выбран ни один предмет, напоминаний не будет.')),
-    h('p.note.bar', 'О личных дедлайнах бот напоминает всегда, по всем пяти отметкам.'),
+    h('p.note.bar', 'О личных дедлайнах бот напоминает всегда, по всем пяти отметкам. О работах с меткой «Сдать лично» не напоминает.'),
   ];
 }
 
@@ -977,7 +1095,7 @@ function pageAbout() {
   return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар ' + schedSpan() + '.\n\nО дедлайнах он напоминает заранее: ' + S.data.marks.map((m) => m.title.toLowerCase()).join(', ') + '. Полоска под дедлайном показывает, какие из этих отметок уже прошли. О зачётах и экзаменах – ' + S.data.examWhen + '.'
     + (all ? '' : '\n\nЧасть сообщений в группу владелец бота выключил.')
     + (q ? '\n\nС ' + q.replace('–', ' до ') + ' бот в группе молчит.' + (S.data.night ? ' Исключение — напоминания за ' + S.data.night + '.' : '') : '')),
-  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/notify', 'напоминания в личку'], ['/files', 'домашка и материалы'], ['/chatid, /myid', 'номера для настройки']]
+  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/notify', 'напоминания в личку'], ['/files', 'домашка и материалы'], ['/rules', 'что сдавать лично, а что из дома'], ['/chatid, /myid', 'номера для настройки']]
     .map(([a, b]) => h('div.row', h('span', a), h('span.v', b)))))];
 }
 
@@ -1086,21 +1204,42 @@ async function pageSettings() {
     const f = e.currentTarget.elements;
     act(e.currentTarget.querySelector('.btn'), async () => { if (await save({ quiet: f.from.value + '-' + f.to.value })) toast('Тихие часы сохранены', 'success'); });
   } }, h('div.two.even', h('label.field', h('span', 'Не писать с'), time('from', d.from)), h('label.field', h('span', 'до'), time('to', d.to))), h('button.btn.plain', { type: 'submit' }, 'Сохранить время'));
-  const person = (p) => h('button.row', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, p.name || 'Без имени'), h('p.sub', 'Может добавлять файлы и общие дедлайны.'),
+  const roleName = (id) => d.roles.find((r) => r.id === id)?.title;
+  // Выбор роли. Староста один: предупреждаем, если роль перейдёт от другого человека.
+  const rolePick = (p, choose) => {
+    const note = h('p.note'), head = d.editors.find((x) => x.role === 'head' && x.id !== p.id);
+    const say = (role) => { note.textContent = role === 'head' ? 'Опрос о сдаче работ будет приходить этому человеку.' + (head ? ' Сейчас староста: ' + (head.name || 'ID ' + head.id) + '. Там роль снимется, а права останутся.' : '') : ''; };
+    say(p.role);
+    return [h('div.choices', { role: 'group', 'aria-label': 'Роль' }, d.roles.map((r) => h('button', { type: 'button', 'aria-pressed': String(r.id === p.role), onclick: (e) => { choose(r.id); pressed(e); say(r.id); } }, r.title))), note];
+  };
+  const personSheet = (p) => {
+    let role = p.role;
+    openSheet(h('h2', { id: 'sheet-title' }, p.name || 'Без имени'), h('p.sub', 'Может добавлять файлы и общие дедлайны и указывать, как сдавать работы. Права у всех ролей одинаковые.'),
+    rolePick(p, (r) => { role = r; }),
     h('p.note', 'Telegram ID: ' + p.id), h('p.err', { role: 'alert' }),
+    h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
+      if (!role) throw new Error('Выбери роль.');
+      S.pages.settings = await api('settings', { who: p.id, role });
+      closeSheet(); toast(roleName(role) + ': ' + (p.name || p.id), 'success'); await refresh();
+    }) }, 'Сохранить роль'),
     h('button.btn.danger', { onclick: (e) => act(e.currentTarget, async () => { if (await save({ drop: p.id })) { closeSheet(); toast('Права убраны', 'success'); } }) }, 'Убрать права'),
-    h('button.btn.plain', { onclick: closeSheet }, 'Оставить')) }, h('span', p.name || 'Нет в чате группы', h('small', 'ID ' + p.id)), icon('right', 18));
-  const add = () => openSheet(h('form', { onsubmit: (e) => {
+    h('button.btn.plain', { onclick: closeSheet }, 'Закрыть'));
+  };
+  const person = (p) => h('button.row', { onclick: () => personSheet(p) }, h('span', p.name || 'Нет в чате группы', h('small', (roleName(p.role) || 'Роль не выбрана') + ' · ID ' + p.id)), icon('right', 18));
+  let newRole;
+  const add = () => { newRole = ''; openSheet(h('form', { onsubmit: (e) => {
     e.preventDefault();
     const box = e.currentTarget.elements.id;
     act(e.currentTarget.querySelector('.btn'), async () => {
-      S.pages.settings = await api('settings', { add: box.value });
+      if (!newRole) throw new Error('Выбери роль.');
+      S.pages.settings = await api('settings', { add: box.value, role: newRole });
       closeSheet(); toast('Права выданы', 'success'); await refresh();
     });
-  } }, h('h2', { id: 'sheet-title' }, 'Староста или зам'), h('p.sub', 'Сможет добавлять домашку и общие дедлайны.'),
+  } }, h('h2', { id: 'sheet-title' }, 'Староста или зам'), h('p.sub', 'Сможет добавлять домашку и общие дедлайны и указывать, как сдавать работы.'),
+  rolePick({ id: 0 }, (r) => { newRole = r; }),
   d.suggest.length > 0 && [h('p.note', 'Админы группы:'), h('div.quick', d.suggest.map((p) => h('button', { type: 'button', onclick: (e) => { e.currentTarget.form.elements.id.value = p.id; buzz(); } }, p.name || String(p.id))))],
   h('label.field', h('span', 'Telegram ID'), h('input', { name: 'id', required: true, inputmode: 'numeric', autocomplete: 'off', placeholder: '123456789' })),
-  h('p.note', 'Человек узнаёт свой ID командой /myid у бота или внизу вкладки «Ещё».'), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Выдать права')));
+  h('p.note', 'Человек узнаёт свой ID командой /myid у бота или внизу вкладки «Ещё».'), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Выдать права'))); };
   // Кнопки: marks — включить и выключить каждую, pick — выбрать одну.
   const marks = (list, key) => h('div.quick.marks', list.map((m) => h('button', { 'aria-pressed': String(m.on), onclick: () => save({ [key]: m.key, set: !m.on }) }, m.title)));
   const pick = (title, c, text, body) => h('div.option', { role: 'group', 'aria-label': title }, h('p', title), h('div.quick.marks', c.options.map((v) => h('button', { 'aria-pressed': String(v === c.value), onclick: () => v !== c.value && save(body(v)) }, text(v)))));
@@ -1119,8 +1258,9 @@ async function pageSettings() {
     h('section', h('h2.title.bar', 'Что писать мне в личку'), h('div.list', d.owner.map(kind)), h('p.note.bar', 'Выключенное остаётся в ленте событий. О потере доступа к СДО и ошибках бот пишет всегда.')),
     d.ai && h('section', h('h2.title.bar', 'ИИ'), h('div.list', toggle('Отвечать с помощью ИИ', 'Вопросы, поддержка и дедлайны обычным текстом', d.ai.on, { ai: !d.ai.on }),
       d.ai.on && d.ai.limits.map((l) => pick(l.title, l.choice, String, (v) => ({ limit: l.key, value: v }))))),
-    h('section', h('h2.title.bar', 'Староста и зам'), h('div.list', d.editors.map(person), h('button.row', { onclick: add }, h('span.link', 'Добавить человека')))),
-    h('section', d.changed && h('button.btn.plain', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, 'Сбросить настройки?'), h('p.sub', 'Всё, что ты поменял на этом экране, вернётся к обычному. Староста и зам, тихие часы и лимит ИИ на группу снова возьмутся из .env.'), h('p.err', { role: 'alert' }),
+    h('section', h('h2.title.bar', 'Староста и замы'), h('div.list', d.editors.map(person), h('button.row', { onclick: add }, h('span.link', 'Добавить человека'))),
+      !d.editors.some((p) => p.role === 'head') && h('p.note.bar', 'Староста не выбран, поэтому опрос о сдаче работ придёт тебе.')),
+    h('section', d.changed && h('button.btn.plain', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, 'Сбросить настройки?'), h('p.sub', 'Всё, что ты поменял на этом экране, вернётся к обычному. Староста и замы, тихие часы и лимит ИИ на группу снова возьмутся из .env, а роли нужно будет выбрать заново.'), h('p.err', { role: 'alert' }),
       h('button.btn', { onclick: (e) => act(e.currentTarget, async () => { if (await save({ reset: true })) { closeSheet(); toast('Настройки сброшены', 'success'); } }) }, 'Сбросить'),
       h('button.btn.plain', { onclick: closeSheet }, 'Оставить как есть')) }, 'Сбросить настройки'),
     h('p.empty', 'Действует сразу, перезапускать бота не нужно.')),
