@@ -71,7 +71,7 @@ func TestWebAccess(t *testing.T) {
 		method, path string
 		need         access
 	}{
-		{"GET", "/api/state", forAll}, {"GET", "/api/schedule?from=20261222&days=7", forAll}, {"GET", "/api/feed", forAll},
+		{"GET", "/api/state", forAll}, {"GET", "/api/schedule?from=20261222&days=7", forAll}, {"GET", "/api/feed", forAll}, {"GET", "/api/releases", forAll},
 		{"GET", "/api/subjects", forAll}, {"GET", "/api/subject?title=x", forAll}, {"GET", "/api/teachers?q=x", forAll}, {"GET", "/api/teacher/0", forAll},
 		{"POST", "/api/deadlines", forMember}, {"GET", "/api/tickets", forAll}, {"POST", "/api/tickets", forMember}, {"POST", "/api/tickets/1/reply", forAll}, {"POST", "/api/deadlines/1", forAll}, {"POST", "/api/deadlines/1/delete", forAll},
 		{"GET", "/api/rules", forMember}, {"POST", "/api/rules", forMember}, {"POST", "/api/rules/parse", forMember}, {"POST", "/api/rules/confirm", forMember},
