@@ -194,6 +194,8 @@ type Settings struct {
 	AILimit    int  `json:"ai_limit,omitempty"`    // обращений к ИИ на всю группу в день
 	// Столько обращений каждого вида в день у владельца, старосты и зама, если у остальных меньше.
 	EditorLimit int `json:"editor_limit,omitempty"`
+
+	PulseOff bool `json:"pulse_off,omitempty"` // не слать никому сообщения об отметке на парах
 }
 
 // Notify — кому и о каких общих дедлайнах напоминать в личку.
@@ -301,6 +303,12 @@ type State struct {
 	SurveyFor string `json:"survey_for,omitempty"`
 	// О какой последней паре перед сроком уже напомнили: "<ID дедлайна>|<срок>|<подгруппа>" → день пары, "-" — пар не осталось.
 	ClassSent map[string]string `json:"class_sent,omitempty"`
+
+	// Отметка на парах (Пульс). Кому бот может написать в личку; кто от чего отказался: qr или open → Telegram ID;
+	// о чём уже написал: "qr|<пара>" и "open|<пара>" → начало пары.
+	Reach     map[int64]bool            `json:"reach,omitempty"`
+	PulseMute map[string]map[int64]bool `json:"pulse_mute,omitempty"`
+	PulseSent map[string]int64          `json:"pulse_sent,omitempty"`
 
 	// Поддержка и предложка, от старых к новым, последний ID и последние номера вопросов и идей.
 	Tickets    []*Ticket      `json:"tickets,omitempty"`
@@ -421,6 +429,25 @@ func (s *State) init() {
 	}
 	if s.TicketNums == nil {
 		s.TicketNums = map[string]int{}
+	}
+	if s.PulseMute == nil {
+		s.PulseMute = map[string]map[int64]bool{}
+	}
+	if s.PulseSent == nil {
+		s.PulseSent = map[string]int64{}
+	}
+	if s.Reach == nil { // раньше бот этого не запоминал: берём тех, кто точно с ним переписывался
+		s.Reach = map[int64]bool{}
+		for id := range s.Notify {
+			s.Reach[id] = true
+		}
+		for _, d := range s.Personal {
+			s.Reach[d.OwnerID] = true
+		}
+		for _, t := range s.Tickets {
+			s.Reach[t.UserID] = true
+		}
+		delete(s.Reach, 0)
 	}
 	for _, t := range s.Tickets {
 		if t.Num == 0 { // раньше счёт был общий

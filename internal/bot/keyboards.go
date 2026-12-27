@@ -26,6 +26,7 @@ import (
 //	t:…         — поддержка и предложка (см. support.go)
 //	f:…         — файлы с домашкой, см. files.go
 //	n:…         — личные уведомления, см. notify.go
+//	p:…         — отметка на парах, см. pulse.go
 //	r:…         — как сдавать: лично или из дома, см. rules.go и survey.go
 //	chk         — проверить сейчас (только владелец)
 const dateKey = "20060102"
@@ -263,6 +264,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		return
 	}
 	private := cq.Message.Chat.IsPrivate()
+	if private {
+		b.meet(cq.From.ID)
+	}
 	loc := b.cfg.Location
 	now := time.Now().In(loc)
 
@@ -323,6 +327,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		return
 	case strings.HasPrefix(data, "n:"):
 		if sc, answer = b.notifyCallback(cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
+	case strings.HasPrefix(data, "p:"):
+		if sc, answer = b.pulseCallback(ctx, cq); sc.text == "" {
 			answer = cut(answer, 190)
 			return
 		}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"dedline-bot/internal/ai"
 	"dedline-bot/internal/config"
+	"dedline-bot/internal/pulse"
 	"dedline-bot/internal/schedule"
 	"dedline-bot/internal/sdo"
 	"dedline-bot/internal/storage"
@@ -61,6 +63,10 @@ type Bot struct {
 
 	members memberCache      // кто точно состоит в чате группы
 	naming  map[int64]naming // кто сейчас вписывает предмет для файла; только для цикла обновлений
+
+	pulse *pulse.Client // отметка на парах, см. pulse.go; nil — выключена в .env
+	watch pulseWatch
+	asked askedCache
 
 	ai interface { // поддержка; nil — ИИ не настроен
 		Answer(ctx context.Context, msgs []ai.Message) (string, error)
@@ -126,6 +132,9 @@ func New(cfg *config.Config, store *storage.Store) (*Bot, error) {
 	if cfg.AIURL != "" {
 		b.ai = ai.New(cfg.AIURL, cfg.AIKey, cfg.AIModel)
 	}
+	if err := b.initPulse(); err != nil {
+		return nil, fmt.Errorf("PULSE_URL: %w", err)
+	}
 	b.loadMove()
 	b.loadSettings()
 	store.Derive(derivePlaces)
@@ -148,6 +157,7 @@ func (b *Bot) Run(ctx context.Context) {
 	b.recoverTickets(ctx)
 
 	go b.checksLoop(ctx)
+	go b.pulseLoop(ctx)
 	b.startWebApp(ctx)
 
 	updates := b.updates(ctx)
@@ -180,7 +190,7 @@ func (b *Bot) setCommands() {
 		tgbotapi.BotCommand{Command: "exams", Description: "Зачёты, экзамены и сколько до сессии"},
 		tgbotapi.BotCommand{Command: "add", Description: "Добавить личный дедлайн"},
 		tgbotapi.BotCommand{Command: "manual", Description: "Свои дедлайны"},
-		tgbotapi.BotCommand{Command: "notify", Description: "Напоминания о дедлайнах в личку"},
+		tgbotapi.BotCommand{Command: "notify", Description: "Что присылать мне в личку"},
 		tgbotapi.BotCommand{Command: "files", Description: "Домашка и материалы к экзаменам"},
 		tgbotapi.BotCommand{Command: "rules", Description: "Что сдавать лично, а что из дома"},
 		tgbotapi.BotCommand{Command: "support", Description: "Задать вопрос о боте"},
@@ -312,6 +322,9 @@ func (b *Bot) sendOnce(ctx context.Context, msg tgbotapi.MessageConfig) (wait ti
 	if errors.As(err, &tgErr) && tgErr.RetryAfter > 0 {
 		return time.Duration(tgErr.RetryAfter) * time.Second
 	}
+	if tgErr != nil && tgErr.Code == http.StatusForbidden && msg.ChatID > 0 {
+		b.unmeet(msg.ChatID) // человек остановил бота; вернётся — запомним снова
+	}
 	log.Printf("не удалось отправить сообщение в %d: %v", msg.ChatID, err)
 	if topicGone(err) { // чтобы ничего не потерялось
 		b.sendKB(ctx, b.cfg.AdminID, "⚠️ Не могу писать в тему группы: её закрыли или удалили. Напиши /topic в другой теме. Сообщение было такое:\n\n"+msg.Text, nil)
@@ -437,6 +450,9 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 	if m.Chat.ID == b.groupID() && m.From != nil && (m.SenderChat == nil || m.SenderChat.ID == m.Chat.ID) {
 		b.rememberMember(m.From.ID)
 	}
+	if m.Chat.IsPrivate() && m.From != nil {
+		b.meet(m.From.ID)
+	}
 	if m.Chat.IsPrivate() && b.handlePrivate(ctx, m) {
 		return
 	}
@@ -470,6 +486,8 @@ func (b *Bot) handleMessage(ctx context.Context, m *tgbotapi.Message) {
 		b.cmdDel(ctx, m)
 	case "notify", "remind":
 		b.cmdNotify(m)
+	case "pulse":
+		b.cmdPulse(ctx, m)
 	case "files", "hw":
 		b.cmdFiles(m)
 	case "rules":
@@ -522,6 +540,10 @@ func (b *Bot) helpText(admin bool) string {
 	if b.appEnabled() {
 		appHelp = "\n/app — открыть приложение: всё то же, но нагляднее"
 	}
+	qr := ""
+	if b.pulseOn() {
+		qr = " и сообщение, когда на паре показывают QR"
+	}
 	free, ask := "", ""
 	if b.aiOn() {
 		free = ". Можно без команды: напиши мне в личку «в пятницу реферат по физике», и ИИ заполнит дедлайн сам (текст уйдёт внешнему сервису)"
@@ -537,7 +559,7 @@ func (b *Bot) helpText(admin bool) string {
 /exams — зачёты, экзамены и сколько до сессии
 /add — добавить личный дедлайн: увидишь его только ты` + free + `
 /manual — свои дедлайны
-/notify — напоминания о дедлайнах группы тебе в личку: выбери предметы и за сколько
+/notify — что присылать тебе в личку: напоминания о дедлайнах` + qr + `
 /files — домашка и материалы к экзаменам
 /rules — что сдавать лично, а что из дома
 /support — задать вопрос о боте
@@ -554,6 +576,7 @@ func (b *Bot) helpText(admin bool) string {
 <b>Команды владельца</b> (только в личке):
 /cookie &lt;значение&gt; — обновить сессию СДО
 /sso &lt;значение&gt; — подключить автоперезаход в СДО через SSO
+/pulse — отметка на парах: что видно в «Пульсе» и кому пишу
 /inbox — вопросы и идеи, которые ждут ответа
 /status — состояние бота
 /pin — заново закрепить список дедлайнов в группе

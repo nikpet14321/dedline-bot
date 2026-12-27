@@ -89,7 +89,7 @@ func TestNotify(tt *testing.T) {
 func TestNotifyButtons(tt *testing.T) {
 	t := newFilesTest(tt)
 	t.want(t.msg(12, tgbotapi.Message{Text: "/notify"}), notMember)
-	t.want(t.msg(11, tgbotapi.Message{Text: "/notify"}), "Сейчас выключены", "n:on")
+	t.want(t.msg(11, tgbotapi.Message{Text: "/notify"}), "Сейчас напоминания о дедлайнах выключены", "n:on")
 	t.want(t.press(11, "n:on"), "За сколько: <b>1 день, 3 часа</b>", "Предметы: <b>все</b>")
 	t.press(11, "n:m:1d")
 	t.want(t.press(11, "n:m:3h"), "answerCallbackQuery")

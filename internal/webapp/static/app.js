@@ -886,7 +886,7 @@ const PAGES = {
   look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
   feed: ['Лента событий', 'Что бот писал в последнее время', pageFeed],
   ask: ['Спросить ИИ', 'О расписании и дедлайнах', pageAsk],
-  notify: ['Личные уведомления', 'О каких дедлайнах напомнить в личку', pageNotify],
+  notify: ['Личные уведомления', 'О чём писать тебе в личку', pageNotify],
   rules: ['Как сдавать', 'Что лично, а что из дома', pageRules],
   own: ['Личные дедлайны', 'Видишь только ты', pageOwn],
   support: ['Поддержка', 'Вопрос о боте', pageSupport],
@@ -1081,7 +1081,7 @@ async function pageNotify() {
     try {
       const r = S.pages.notify = await api('notify', body);
       buzz();
-      if (r.noDM) toast('Включено, но напоминания не дойдут: открой личку с ботом и нажми «Старт».', 'warning');
+      if (r.noDM) toast('Включено, но сообщения не дойдут: открой личку с ботом и нажми «Старт».', 'warning');
     } catch (e) { toast(e.message, 'error'); }
     if (S.sub === 'notify') await render();
   };
@@ -1092,6 +1092,9 @@ async function pageNotify() {
     d.on && h('section', h('h2.title.bar', 'Предметы'), h('div.list', switchRow('Все предметы', 'И новые, когда появятся', d.all, save({ all: !d.all })),
       !d.all && d.subjects.map((s) => switchRow(s.title, '', s.on, save({ subject: s.name, set: !s.on })))),
       !d.all && !d.subjects.some((s) => s.on) && h('p.warn', 'Не выбран ни один предмет, напоминаний не будет.')),
+    d.pulse.length > 0 && h('section', h('h2.title.bar', 'Отметка на парах'),
+      h('div.list', d.pulse.map((k) => switchRow(k.title, k.text, k.on, save({ pulse: k.id, set: !k.on })))),
+      h('p.note.bar', 'Бот смотрит в «Пульс» во время пар. Сам он никого не отмечает.')),
     h('p.note.bar', 'О личных дедлайнах бот напоминает всегда, по всем пяти отметкам. О работах с меткой «Сдать лично» не напоминает.'),
   ];
 }
@@ -1107,7 +1110,7 @@ function pageAbout() {
   return [h('div.panel.rich', 'Бот следит за СДО и расписанием группы ' + (S.data.group || '') + ' и пишет в общий чат о новых заданиях, переносах сроков и изменениях пар ' + schedSpan() + '.\n\nО дедлайнах он напоминает заранее: ' + S.data.marks.map((m) => m.title.toLowerCase()).join(', ') + '. Полоска под дедлайном показывает, какие из этих отметок уже прошли. О зачётах и экзаменах – ' + S.data.examWhen + '.'
     + (all ? '' : '\n\nЧасть сообщений в группу владелец бота выключил.')
     + (q ? '\n\nС ' + q.replace('–', ' до ') + ' бот в группе молчит.' + (S.data.night ? ' Исключение — напоминания за ' + S.data.night + '.' : '') : '')),
-  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/notify', 'напоминания в личку'], ['/files', 'домашка и материалы'], ['/rules', 'что сдавать лично, а что из дома'], ['/chatid, /myid', 'номера для настройки']]
+  h('section', h('h2.title.bar', 'Команды в чате'), h('div.list', [['/deadlines', 'дедлайны'], ['/today, /tomorrow', 'пары на день'], ['/week, /nextweek', 'пары на неделю'], ['/exams', 'зачёты и экзамены'], ['/add, /manual', 'личные дедлайны'], ['/notify', 'что присылать в личку'], ['/files', 'домашка и материалы'], ['/rules', 'что сдавать лично, а что из дома'], ['/chatid, /myid', 'номера для настройки']]
     .map(([a, b]) => h('div.row', h('span', a), h('span.v', b)))))];
 }
 

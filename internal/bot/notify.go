@@ -241,8 +241,13 @@ func check(on bool, text string) string {
 func (b *Bot) notifyScreen(id int64) screen {
 	n := b.notifyOf(id)
 	text := "🔔 <b>Личные уведомления</b>\n\nНапомню тебе в личку о дедлайнах группы. Предметы и время выбираешь сам, в группе ничего не меняется. О сроках работ, которые сдают лично 🏫, не напоминаю."
+	extra := b.pulseRows(id)
+	if len(extra) > 0 {
+		text += "\n\n📲 Ещё пишу, когда на паре показывают QR для отметки. Это выключается отдельно."
+	}
 	if !n.On {
-		return screen{text + "\n\nСейчас выключены.", keyboard(row(btn("🔔 Включить", "n:on")), row(btn("☰ Меню", "menu")))}
+		rows := append([][]tgbotapi.InlineKeyboardButton{row(btn("🔔 Напоминать о дедлайнах", "n:on"))}, extra...)
+		return screen{text + "\n\nСейчас напоминания о дедлайнах выключены.", keyboard(append(rows, row(btn("☰ Меню", "menu")))...)}
 	}
 	var marks []string
 	var bs []tgbotapi.InlineKeyboardButton
@@ -267,7 +272,8 @@ func (b *Bot) notifyScreen(id int64) screen {
 	if q := b.quietText(); q != "" {
 		text += "\n\n<i>Ночью (" + q + ") пишу только за 3 часа и за час, остальное придёт утром.</i>"
 	}
-	return screen{text, keyboard(bs[:3], bs[3:], row(btn("📚 Выбрать предметы", "n:s")), row(btn("🔕 Выключить", "n:off"), btn("☰ Меню", "menu")))}
+	rows := append([][]tgbotapi.InlineKeyboardButton{bs[:3], bs[3:], row(btn("📚 Выбрать предметы", "n:s"))}, extra...)
+	return screen{text, keyboard(append(rows, row(btn("🔕 Не напоминать", "n:off"), btn("☰ Меню", "menu")))...)}
 }
 
 func (b *Bot) notifySubjectsScreen(id int64) screen {
@@ -347,7 +353,11 @@ func (b *Bot) apiNotify(_ context.Context, _ *http.Request, u webapp.User) (any,
 	for _, s := range b.notifySubjects(n) {
 		subjects = append(subjects, map[string]any{"name": s, "title": subjectLabel(s), "on": n.Some && wantsSubject(n, s)})
 	}
-	return map[string]any{"on": n.On, "all": !n.Some, "marks": marks, "subjects": subjects}, nil
+	pairs := []map[string]any{}
+	for _, k := range b.pulseFor(u.ID) {
+		pairs = append(pairs, map[string]any{"id": k.id, "title": k.title, "text": k.text, "on": b.pulseWants(u.ID, k.id)})
+	}
+	return map[string]any{"on": n.On, "all": !n.Some, "marks": marks, "subjects": subjects, "pulse": pairs}, nil
 }
 
 // apiSaveNotify меняет что-то одно и возвращает все настройки заново.
@@ -357,7 +367,8 @@ func (b *Bot) apiSaveNotify(ctx context.Context, r *http.Request, u webapp.User)
 		All     *bool  `json:"all"`
 		Mark    string `json:"mark"`
 		Subject string `json:"subject"`
-		Set     bool   `json:"set"` // включить mark или subject
+		Pulse   string `json:"pulse"` // qr или open, см. pulseKinds
+		Set     bool   `json:"set"`   // включить mark, subject или pulse
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
@@ -378,17 +389,24 @@ func (b *Bot) apiSaveNotify(ctx context.Context, r *http.Request, u webapp.User)
 		}
 	case slices.Contains(b.notifySubjects(b.notifyOf(u.ID)), in.Subject):
 		change = func(n *storage.Notify) { n.Some = true; pickSubject(n, in.Subject, in.Set) }
+	case slices.ContainsFunc(b.pulseFor(u.ID), func(k msgKind) bool { return k.id == in.Pulse }):
 	default:
 		return nil, apiErr{http.StatusBadRequest, "Не понял, что поменять."}
 	}
-	if err := b.changeNotify(u.ID, change); err != nil {
+	var err error
+	if change != nil {
+		err = b.changeNotify(u.ID, change)
+	} else {
+		err = b.setPulse(u.ID, in.Pulse, in.Set)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if problem != "" {
 		return nil, apiErr{http.StatusBadRequest, problem}
 	}
 	out, err := b.apiNotify(ctx, r, u)
-	if err == nil && in.On != nil && *in.On {
+	if err == nil && (in.On != nil && *in.On || change == nil && in.Set) {
 		out.(map[string]any)["noDM"] = !b.canWriteTo(u.ID)
 	}
 	return out, err
