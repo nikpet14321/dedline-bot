@@ -24,6 +24,8 @@ type Config struct {
 
 	SSOURL string // realm SSO МИРЭА для автоперезахода: https://sso.mirea.ru/realms/mirea
 
+	PulseURL string // https://pulse.mirea.ru; пусто — Пульс выключен
+
 	ScheduleURL   string // https://schedule-of.mirea.ru
 	ScheduleGroup string // например ИКБО-10-24
 
@@ -63,6 +65,7 @@ func Load(envFile string) (*Config, error) {
 		SDOURL:        strings.TrimRight(get("SDO_URL", "https://online-edu.mirea.ru"), "/"),
 		MoodleSession: os.Getenv("MOODLE_SESSION"),
 		SSOURL:        strings.TrimRight(get("SSO_URL", "https://sso.mirea.ru/realms/mirea"), "/"),
+		PulseURL:      strings.TrimRight(get("PULSE_URL", "https://pulse.mirea.ru"), "/"),
 		ScheduleURL:   strings.TrimRight(get("SCHEDULE_URL", "https://schedule-of.mirea.ru"), "/"),
 		ScheduleGroup: strings.TrimSpace(os.Getenv("SCHEDULE_GROUP")),
 		StateFile:     get("STATE_FILE", "state.json"),
@@ -75,6 +78,12 @@ func Load(envFile string) (*Config, error) {
 	}
 	if c.TelegramToken == "" {
 		return nil, fmt.Errorf("не задан TELEGRAM_TOKEN")
+	}
+
+	if c.PulseURL == "off" {
+		c.PulseURL = ""
+	} else if u, err := url.Parse(c.PulseURL); err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("PULSE_URL: нужен адрес вида https://… или off, получено %q", c.PulseURL)
 	}
 
 	for key, v := range map[string]string{"WEBAPP_URL": c.WebAppURL, "WEBAPP_LINK": c.WebAppLink} {

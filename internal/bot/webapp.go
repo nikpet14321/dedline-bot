@@ -289,6 +289,7 @@ func (b *Bot) guard(need access, fn apiFunc, limit ...int64) http.HandlerFunc {
 				return
 			}
 		}
+		b.meet(u.ID)
 		if size > maxBody && (r.ContentLength < 0 || r.ContentLength > maxBody) {
 			leave, err := b.heavy.enter(r.Context(), u.ID)
 			if err != nil {

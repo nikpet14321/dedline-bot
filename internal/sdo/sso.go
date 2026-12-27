@@ -47,6 +47,11 @@ func (c *Client) SetSSOURL(raw string) error {
 	return nil
 }
 
+// Browser — клиент с теми же cookie: по сессии SSO бот входит и в другие сервисы МИРЭА.
+func (c *Client) Browser() *http.Client {
+	return &http.Client{Jar: c.jar, Transport: c.http.Transport}
+}
+
 func (c *Client) sso() *url.URL {
 	c.mu.Lock()
 	defer c.mu.Unlock()
