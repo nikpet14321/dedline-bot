@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,23 @@ func TestReleases(tt *testing.T) {
 		first := r["list"].([]any)[0].(map[string]any)
 		if _, got := first["owner"]; got != owner || first["version"] != version || len(first["items"].([]any)) == 0 {
 			t.Errorf("что нового для %d: %v", id, first)
+		}
+	}
+}
+
+// Историю изменений на GitHub легко забыть: приложение её не показывает.
+func TestChangelog(t *testing.T) {
+	data, err := os.ReadFile("../../CHANGELOG.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ := strings.Cut(string(data), "\n## ")
+	if !strings.HasPrefix(list, version+" — ") {
+		t.Errorf("в CHANGELOG.md первой должна идти версия %s", version)
+	}
+	for _, r := range releases {
+		if !strings.Contains(string(data), "\n## "+r.version+" — ") {
+			t.Errorf("в CHANGELOG.md нет версии %s", r.version)
 		}
 	}
 }
