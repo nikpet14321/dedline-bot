@@ -620,7 +620,22 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 		}
 		return t.In(loc).Format("02.01 15:04")
 	}
-	backups := b.store.Backups()
+	// Проверка, которой нет заметно дольше обычного, — повод посмотреть, что случилось.
+	checked := func(label string, t time.Time, every time.Duration) statusRow {
+		r := statusRow{label, at(t), ""}
+		if !t.IsZero() && now.Sub(t) > max(3*every, time.Hour) {
+			r.Tone = "bad"
+		}
+		return r
+	}
+	copies := statusRow{"Резервная копия", "ещё нет", ""}
+	if names := b.store.Backups(); len(names) > 0 {
+		last := names[len(names)-1]
+		copies.Value = fmt.Sprintf("%s, всего %d", backupDate(last), len(names))
+		if backupOld(last, now) {
+			copies.Tone = "bad"
+		}
+	}
 	var groups []statusGroup
 	b.store.View(func(s *storage.State) {
 		sess := statusRow{"Сессия СДО", "работает", "ok"}
@@ -636,7 +651,7 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 				sso = statusRow{"Автоперезаход", "сессия SSO истекла", "bad"}
 			}
 		}
-		accessRows := []statusRow{sess, sso}
+		accessRows := []statusRow{sso}
 		if exp := sdo.SSOExpiry(b.sdo.SSO()); !exp.IsZero() && !s.SSODead {
 			accessRows = append(accessRows, statusRow{"SSO действует до", at(exp), ""})
 		}
@@ -654,10 +669,10 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 			acts += len(c.Activities)
 		}
 		checks := []statusRow{
-			{fmt.Sprintf("Дедлайны · впереди %d", future), at(s.LastDeadlineCheck), ""},
-			{fmt.Sprintf("Курсы · %d, элементов %d", len(s.Courses), acts), at(s.LastCoursesCheck), ""},
-			{fmt.Sprintf("Оценки · курсов %d", len(s.Grades)), at(s.LastGradesCheck), ""},
-			{fmt.Sprintf("Расписание · пар %d", len(s.Lessons)), at(s.LastScheduleCheck), ""},
+			{fmt.Sprintf("Дедлайны · впереди %d", future), at(s.LastDeadlineCheck), ""}, // оценка этой проверки – в «Главном»
+			checked(fmt.Sprintf("Курсы · %d, элементов %d", len(s.Courses), acts), s.LastCoursesCheck, b.cfg.CoursesInterval),
+			checked(fmt.Sprintf("Оценки · курсов %d", len(s.Grades)), s.LastGradesCheck, b.cfg.GradesInterval),
+			checked(fmt.Sprintf("Расписание · пар %d", len(s.Lessons)), s.LastScheduleCheck, b.cfg.ScheduleInterval),
 		}
 
 		chat := []statusRow{{"ID чата группы", "не задан", "bad"}}
@@ -690,11 +705,14 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 		} else {
 			work = append(work, statusRow{"Последний перерыв", downSpan(s.LastDownFrom, s.LastDownTo, loc), ""})
 		}
-		if len(backups) > 0 {
-			work = append(work, statusRow{"Резервные копии", fmt.Sprintf("%d, последняя %s", len(backups), backupDate(backups[len(backups)-1])), ""})
-		}
 
-		groups = []statusGroup{{"Доступ", accessRows}, {"Последние проверки", checks}, {"Чат группы", chat}, {"Работа бота", work}}
+		aiSum, aiRows := b.aiStatus(s)
+		top := statusGroup{"Главное", []statusRow{sess, checked("Проверка СДО", s.LastDeadlineCheck, b.cfg.DeadlineInterval), aiSum, copies}}
+		groups = []statusGroup{{"Доступ", accessRows}, {"Последние проверки", checks}}
+		if len(aiRows) > 0 {
+			groups = append(groups, statusGroup{"На что ушли запросы к ИИ", aiRows})
+		}
+		groups = append(groups, statusGroup{"Чат группы", chat}, statusGroup{"Работа бота", work})
 		if len(s.LastErrors) > 0 {
 			var rows []statusRow
 			for k, v := range s.LastErrors {
@@ -703,6 +721,7 @@ func (b *Bot) apiStatus(context.Context, *http.Request, webapp.User) (any, error
 			sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
 			groups = append([]statusGroup{{"Ошибки", rows}}, groups...)
 		}
+		groups = append([]statusGroup{top}, groups...)
 	})
 	return map[string]any{"groups": groups}, nil
 }

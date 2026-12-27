@@ -179,9 +179,18 @@ func (b *Bot) weeklyReportText(w storage.WeekStats, now time.Time) string {
 
 // backupDate: «state-2026-12-14.json» → «14.12».
 func backupDate(name string) string {
-	d := strings.TrimSuffix(strings.TrimPrefix(name, "state-"), ".json")
+	d := backupDay(name)
 	if t, err := time.Parse("2006-01-02", d); err == nil {
 		return t.Format("02.01")
 	}
 	return d
+}
+
+func backupDay(name string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(name, "state-"), ".json")
+}
+
+// backupOld — копии нет ни за сегодня, ни за вчера, хотя бот делает их каждый день.
+func backupOld(name string, now time.Time) bool {
+	return backupDay(name) < now.AddDate(0, 0, -1).Format("2006-01-02")
 }

@@ -212,6 +212,7 @@ func (b *Bot) webHandler() http.Handler {
 		"GET /api/teachers":               b.guard(forAll, b.apiTeachers),
 		"GET /api/teacher/{id}":           b.guard(forAll, b.apiTeacher),
 		"GET /api/feed":                   b.guard(forAll, b.apiFeed),
+		"GET /api/releases":               b.guard(forAll, b.apiReleases),
 		"GET /api/files":                  b.guard(forAll, b.apiFiles), // участников группы проверяют сами обработчики
 		"POST /api/files/{id}/send":       b.guard(forAll, b.apiSendFile),
 		"POST /api/files/{id}/delete":     b.guard(forAll, b.apiDeleteFile),

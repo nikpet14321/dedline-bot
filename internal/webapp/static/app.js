@@ -331,6 +331,7 @@ async function refresh(redraw = true) {
   }
   while (drag) await wait(150); // не выдёргиваем страницу из-под пальца
   applyState(d, at);
+  S.fresh = true;
   S.pages = {};
   S.syncError = '';
   saveCache();
@@ -607,7 +608,7 @@ async function viewWeek() {
       'aria-label': dayName(d.day) + ', ' + count(pairsTotal(d), 'пара', 'пары', 'пар') + (due.has(d.day) ? ', есть дедлайн' : ''),
     }, h('small', WD[wday(d.day)]), h('b.num', String(+d.day.slice(6))), h('span.dots', d.blocks.slice(0, 5).map((b) => h('i.' + kindOf(b))))))),
     h('div.tools', h('div.seg', [['day', 'День'], ['week', 'Вся неделя']].map(([m, t]) => h('button', { 'aria-pressed': String(w.mode === m), onclick: () => turnTo(w.day, m) }, t))),
-      own && h('button.round', { 'aria-label': 'Поиск предмета или преподавателя', onclick: () => openSub('search') }, icon('search'))),
+      own && searchButton()),
     !w.loaded ? (own ? empty('Расписание ещё не загружено', 'Бот скачает его при ближайшей проверке.') : empty('Занятий нет', 'На сайте МИРЭА у преподавателя сейчас пустое расписание.'))
       : h('div', { id: 'pager' }, paneFor(w.day)),
   ];
@@ -659,7 +660,7 @@ function viewDue() {
   for (const d of list) groups.set(d.day, [...(groups.get(d.day) || []), d]);
   return [
     h('header.head', h('div', h('h1', 'Дедлайны'), h('p', all.length ? 'Впереди ' + all.length : 'Впереди пусто')),
-      h('button.add', { onclick: addSheet }, 'Добавить свой')),
+      h('div.acts', searchButton(), h('button.add', { onclick: addSheet }, 'Добавить'))),
     sdoWarning(),
     chips.length > 1 && h('div.chips', chips.map(([k, t]) => h('button.chip', { 'aria-pressed': String(S.filter === k), onclick: () => { buzz(); S.filter = k; render(); } }, t))),
     list.length ? [...groups].map(([k, ds]) => h('div.group', h('h2', cap(dayName(k)), h('span', rel(k))), h('div.list', ds.map((d) => deadlineRow(d)))))
@@ -777,7 +778,7 @@ const forgetFiles = () => { for (const k of Object.keys(S.pages)) if (k.startsWi
 
 async function viewFiles() {
   const { member, files, used, limit, archive } = await page('files');
-  const head = h('header.head', h('div', h('h1', 'Файлы'), h('p', member && S.data.user.editor ? 'Занято ' + nb(sizeText(used)) + ' из ' + nb(sizeText(limit)) : 'Домашка и материалы к экзаменам')), S.data.user.editor && h('button.add', { onclick: addFileSheet }, 'Добавить'));
+  const head = h('header.head', h('div', h('h1', 'Файлы'), h('p', member && S.data.user.editor ? 'Занято ' + nb(sizeText(used)) + ' из ' + nb(sizeText(limit)) : 'Домашка и материалы к экзаменам')), h('div.acts', member && searchButton(), S.data.user.editor && h('button.add', { onclick: addFileSheet }, 'Добавить')));
   if (!member) return [head, empty('Только для группы', 'Файлы видят участники чата группы. Вступи в него и открой вкладку ещё раз.')];
   const old = archive > 0 && h('section', h('div.list', pageRow('semesters')));
   if (!files.length) return [head, empty('Пока ни одного файла', S.data.user.editor ? 'Пришли боту в личку файл с домашкой, и он появится здесь у всей группы.' : 'Домашка появится здесь, когда её добавит староста или зам.'), old];
@@ -878,7 +879,8 @@ function viewExam() {
 // ---------- экран «Ещё» ----------
 
 const PAGES = {
-  search: ['Поиск', 'Предметы и расписание преподавателей', pageSearch],
+  search: ['Поиск', 'Предметы, преподаватели, дедлайны, файлы', pageSearch],
+  releases: ['Что нового', 'Что изменилось в боте', pageReleases],
   subject: ['Предмет', '', pageSubject],
   teacher: ['Преподаватель', '', pageTeacher],
   look: ['Оформление', 'Стекло, цвета, скругления', pageLook],
@@ -919,7 +921,7 @@ function viewMore() {
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
       actionRow('Закрепить список в группе', 'Отправит новое сообщение и закрепит его', 'pin'))),
     h('section', h('div.list', h('button.row', { onclick: () => copy(String(u.id)) }, h('span', 'Твой Telegram ID', h('small', 'Нажми, чтобы скопировать')), h('span.v.num', String(u.id))),
-      h('div.row', h('span', 'Версия бота', S.data.built && h('small', 'Собрана ' + S.data.built)), h('span.v.num', S.data.version)))),
+      h('button.row', { onclick: () => openSub('releases') }, h('span', 'Версия бота', h('small', 'Что нового' + (S.data.built ? ' · собрана ' + S.data.built : ''))), h('span.v.num', S.data.version), icon('right', 18)))),
   ];
 }
 
@@ -954,38 +956,48 @@ async function pageFeed() {
 const enc = encodeURIComponent;
 const plain = (t) => t.toLowerCase().replace(/ё/g, 'е');
 const openTeacher = (name, id) => openSub('teacher', newSched('', { title: name, id, mode: 'week' }));
+const searchButton = () => h('button.round', { 'aria-label': 'Поиск', onclick: () => openSub('search') }, icon('search'));
 const teacherRow = (name, id) => h('button.row', { onclick: () => openTeacher(name, id) }, h('span', name), icon('right', 18));
 
 async function pageSearch() {
   const a = (S.arg ||= { q: '' }), { subjects } = await page('subjects');
   const ours = [...new Set(subjects.flatMap((s) => s.teachers))].sort((x, y) => x.localeCompare(y, 'ru'));
   const local = h('div'), far = h('div');
-  let timer, no = 0;
+  let timer, no = 0, files = null; // файлы загружаются следом, чтобы поиск открывался сразу
   const section = (title, rows) => rows.length > 0 && h('section', h('h2.title.bar', title), h('div.list', rows));
-  const draw = () => {
+  const draw = (ask) => {
     const words = plain(a.q).split(/\s+/).filter(Boolean), fits = (t) => words.every((w) => plain(t).includes(w));
     const subj = subjects.filter((s) => fits(s.title)), names = ours.filter(fits);
+    // Бот присылает только общие и свои личные дедлайны, а файлы – только участникам группы.
+    const dls = words.length ? futureDeadlines().filter((d) => fits([d.name, d.course, d.personal && 'личный', d.place && PLACES[d.place][0]].filter(Boolean).join(' '))) : [];
+    const docs = words.length ? (files || []).filter((f) => fits([f.title, f.subject, f.exam ? examKind(f.exam) + ' к экзамену' : 'Домашка', FILE_TYPES[f.type] || 'PDF'].join(' '))) : [];
+    const own = dls.length + docs.length > 0;
     local.replaceChildren(...[
+      section('Дедлайны', dls.map((d) => deadlineRow(d, true))),
+      section('Файлы', docs.map(fileRow)),
       section(words.length ? 'Предметы' : 'Предметы группы', subj.map((s) => h('button.row', { onclick: () => openSub('subject', { title: s.title, teachers: s.teachers }) },
         h('span', s.title, h('small', cap(rel(s.next.day)) + ' в ' + s.next.from + (s.next.location ? ' · ' + s.next.location : ''))), icon('right', 18)))),
       section('Преподаватели группы', names.map((n) => teacherRow(n))),
     ].filter(Boolean));
     // Остальных преподавателей ищет сайт МИРЭА: спрашиваем, когда человек перестал печатать.
     clearTimeout(timer);
-    const mine = ++no, q = a.q.trim(), nothing = !subj.length && !names.length;
+    const mine = ++no, q = a.q.trim(), nothing = !subj.length && !names.length && !own;
     if (q.length < 3) { far.replaceChildren(nothing ? empty('Ничего не нашлось', 'Чтобы искать среди всех преподавателей, введи хотя бы три буквы фамилии.') : ''); return; }
+    // Нашлись дедлайн или файл: их названия чужому сайту сами не отправляем, только по кнопке.
+    if (own && !ask) { far.replaceChildren(h('section', h('button.btn.plain', { onclick: () => draw(true) }, 'Искать среди всех преподавателей'))); return; }
     far.replaceChildren(h('p.boot', 'Ищу преподавателей…'));
     timer = setTimeout(async () => {
       let out;
       try {
         const rest = (await page('teachers?q=' + enc(q))).teachers.filter((t) => !names.includes(t.name));
-        out = section(names.length ? 'Другие преподаватели' : 'Преподаватели', rest.map((t) => teacherRow(t.name, t.id))) || (nothing ? empty('Ничего не нашлось', 'Проверь, как пишется предмет или фамилия.') : '');
+        out = section(names.length ? 'Другие преподаватели' : 'Преподаватели', rest.map((t) => teacherRow(t.name, t.id))) || (nothing ? empty('Ничего не нашлось', 'Проверь, как пишется слово или фамилия.') : '');
       } catch (e) { out = h('p.err', { role: 'alert' }, e.message); }
       if (mine === no) far.replaceChildren(out);
     }, 350);
   };
   draw();
-  return [h('label.field.find', icon('search', 20), h('input', { type: 'search', 'aria-label': 'Предмет или преподаватель', placeholder: 'Предмет или преподаватель', value: a.q, maxlength: 100, autocomplete: 'off', enterkeyhint: 'search',
+  page('files').then((r) => { files = r.files; if (files.length && a.q) draw(); }).catch(() => {}); // без файлов остальной поиск работает
+  return [h('label.field.find', icon('search', 20), h('input', { type: 'search', 'aria-label': 'Что найти', placeholder: 'Предмет, дедлайн, файл, фамилия', value: a.q, maxlength: 100, autocomplete: 'off', enterkeyhint: 'search',
     oninput: (e) => { a.q = e.target.value; draw(); }, onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } })), local, far];
 }
 
@@ -1184,7 +1196,9 @@ async function pageReport() { return h('div.panel', rich((await page('report')).
 
 async function pageStatus() {
   const { groups } = await page('status');
-  return [groups.map((g) => h('div.group', h('h2', g.title), h('div.list', g.rows.map((r) => h('div.row' + (r.value.length > 34 ? '.stack' : ''), h('span', r.label), h('span.v.num' + (r.tone ? '.' + r.tone : ''), r.value)))))),
+  const bad = [...new Set(groups.flatMap((g) => g.rows).filter((r) => r.tone === 'bad').map((r) => cap(r.label.split(' · ')[0])))];
+  return [h('p.health' + (bad.length ? '.bad' : ''), { role: 'status' }, h('b', bad.length ? 'Нужно внимание' : 'Всё в порядке'), bad.length > 0 && h('span', bad.join(', '))),
+    groups.map((g) => h('div.group', h('h2', g.title), h('div.list', g.rows.map((r) => h('div.row' + (r.value.length > 34 ? '.stack' : ''), h('span', r.label), h('span.v.num' + (r.tone ? '.' + r.tone : ''), r.value)))))),
     h('section', h('button.btn.plain', { onclick: () => { S.pages = {}; render(); } }, 'Обновить'))];
 }
 
@@ -1629,6 +1643,55 @@ function showNews({ t, reply }, more) {
   buzz('success');
 }
 
+// ---------- что нового ----------
+
+// Какую версию человек уже видел, помнит устройство. Кто открыл приложение впервые, список изменений не получает.
+const RELEASE = 'release';
+let seen = null, releaseBusy = false;
+try {
+  const of = (key) => { const c = JSON.parse(localStorage.getItem(key)); return c && c.id === userId ? c : null; };
+  seen = of(RELEASE)?.version ?? (known || of(CACHE) ? '' : null); // '' – пользовался приложением, когда списка ещё не было
+} catch {}
+
+function saveSeen(v) {
+  seen = v;
+  try { localStorage.setItem(RELEASE, JSON.stringify({ id: userId, version: v })); } catch {}
+}
+
+// newer('1.10', '1.9') – по числам, а не по буквам.
+function newer(a, b) {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
+
+const releaseList = (r) => h('ul.news', [...r.items, ...(r.owner || [])].map((t) => h('li', t)));
+
+// Показываем, только когда человек ничем не занят: не поверх шторки, раздела или начатого жеста.
+async function checkRelease() {
+  if (!S.fresh || releaseBusy || seen === S.data.version) return;
+  if (seen === null) { saveSeen(S.data.version); return; }
+  const free = () => !document.hidden && !$('#sheet').open && !S.sub && !drag && !newsId; // плашка об ответе важнее
+  if (!free()) return;
+  releaseBusy = true;
+  try {
+    const { list } = await api('releases');
+    const fresh = seen ? list.filter((r) => newer(r.version, seen)) : list.slice(0, 1);
+    if (!free()) return;
+    saveSeen(S.data.version);
+    if (fresh.length) {
+      openSheet(h('h2', { id: 'sheet-title' }, 'Что нового'), h('p.sub', 'Бот обновился до версии ' + S.data.version),
+        fresh.map((r) => [fresh.length > 1 && h('p.note.near', 'Версия ' + r.version), releaseList(r)]).flat(), h('button.btn', { onclick: closeSheet }, 'Понятно'));
+      $('#sheet').scrollTop = 0; // длинный список браузер прокручивает к кнопке
+    }
+  } catch {} finally { releaseBusy = false; } // не загрузилось – попробуем при следующей проверке
+}
+
+async function pageReleases() {
+  const { list } = await page('releases');
+  return list.map((r) => h('section', h('h2.title.bar', 'Версия ' + r.version), h('div.panel', releaseList(r))));
+}
+
 // ---------- шторка и действия ----------
 
 function openSheet(...kids) {
@@ -1947,7 +2010,7 @@ async function tick(maxAge = 5 * 60e3) {
   if (S.tab !== 'more') render();
 }
 setInterval(() => tick(), 30e3);
-const watch = () => live().then(checkNews);
+const watch = () => live().then(checkNews).then(checkRelease);
 setInterval(watch, 3e3);
 document.addEventListener('visibilitychange', () => {
   // Вернулись из чата с ботом: возможно, только что прислали файл.

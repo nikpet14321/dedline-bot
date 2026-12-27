@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"dedline-bot/internal/storage"
 )
@@ -76,4 +77,31 @@ func (b *Bot) warnLeft(ctx context.Context, user int64, q quota) {
 		text = fmt.Sprintf("⏳ Сегодня ИИ разберёт ещё <b>%d</b> фраз о сдаче. Завтра снова будет %d, а кнопки в опросе этот лимит не тратят.", q.left, q.limit)
 	}
 	b.send(ctx, user, text)
+}
+
+// aiStatus — расход ИИ за сегодня для владельца: сколько всего и на что. Кто именно спрашивал, не показываем.
+// Вызывать под блокировкой состояния.
+func (b *Bot) aiStatus(s *storage.State) (sum statusRow, rows []statusRow) {
+	used, limit := b.aiUsed(s), b.aiLimit()
+	sum = statusRow{"Запросы к ИИ сегодня", fmt.Sprintf("%d из %d", used, limit), ""}
+	switch {
+	case b.ai == nil:
+		sum.Value = "ИИ не подключён"
+	case !b.aiOn():
+		sum.Value = fmt.Sprintf("ИИ выключен, было %d", used)
+	case used >= limit:
+		sum.Tone = "bad"
+	}
+	byKind, day := map[string]int{}, b.now().Format(dateKey)
+	for k, n := range s.AIParsed {
+		if p := strings.SplitN(k, "|", 3); p[0] == day { // день|человек|вид, у дедлайнов вида нет
+			byKind[strings.Join(p[min(len(p), 2):], "")] += n
+		}
+	}
+	for _, x := range [][2]string{{askKind, "Вопросы"}, {parseKind, "Дедлайны обычным текстом"}, {ruleKind, "Правила «Как сдавать»"}, {supportKind, "Поддержка"}} {
+		if n := byKind[x[0]]; n > 0 {
+			rows = append(rows, statusRow{x[1], strconv.Itoa(n), ""})
+		}
+	}
+	return sum, rows
 }
