@@ -56,6 +56,9 @@ func newFilesTest(t *testing.T) *filesTest {
 		} else if r.MultipartForm != nil && len(r.MultipartForm.File["photo"]) > 0 {
 			call += "|фото загружено"
 		}
+		if s := f.Get("sticker"); s != "" {
+			call += "|стикер " + s
+		}
 		if th := f.Get("message_thread_id"); th != "" {
 			call += "|тема " + th
 		}
@@ -81,7 +84,7 @@ func newFilesTest(t *testing.T) *filesTest {
 			w.Write(testPNG)
 		case method == "getChatAdministrators":
 			fmt.Fprint(w, `{"ok":true,"result":[{"status":"administrator","user":{"id":77,"first_name":"Олег"}},{"status":"administrator","user":{"id":10,"first_name":"Ира"}},{"status":"administrator","user":{"id":1,"is_bot":true,"first_name":"бот"}}]}`)
-		case method == "sendMessage" || method == "sendDocument" || method == "editMessageText":
+		case method == "sendMessage" || method == "sendSticker" || method == "sendDocument" || method == "editMessageText":
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":5,"date":0,"chat":{"id":1,"type":"private"}}}`)
 		default:
 			fmt.Fprint(w, `{"ok":true,"result":true}`)

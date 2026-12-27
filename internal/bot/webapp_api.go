@@ -147,6 +147,7 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 		"inbox":     inbox,
 		"group":     group,
 		"bot":       b.botName(),
+		"donate":    b.prefs().Donate,
 		"version":   version,
 		"built":     built,
 		"tz":        loc.String(),
@@ -798,6 +799,9 @@ type ticketMsgDTO struct {
 	Text  string `json:"text"`
 	At    int64  `json:"at"`
 	Photo bool   `json:"photo,omitempty"` // картинка грузится отдельно: tickets/<id>/photo/<номер сообщения>
+	// Стикер; Photo говорит, есть ли у него картинка.
+	Sticker bool   `json:"sticker,omitempty"`
+	Emoji   string `json:"emoji,omitempty"`
 }
 
 type ticketDTO struct {
@@ -829,7 +833,11 @@ func newTicketDTO(t *storage.Ticket, viewer int64) ticketDTO {
 		out.Poll, out.Votes = true, len(t.Poll.Votes)
 	}
 	for _, m := range t.Msgs {
-		out.Msgs = append(out.Msgs, ticketMsgDTO{m.From, m.Text, m.At.Unix(), m.Photo != ""})
+		d := ticketMsgDTO{From: m.From, Text: m.Text, At: m.At.Unix(), Photo: msgPic(m) != ""}
+		if m.Sticker != nil {
+			d.Sticker, d.Emoji = true, m.Sticker.Emoji
+		}
+		out.Msgs = append(out.Msgs, d)
 	}
 	return out
 }
@@ -975,6 +983,14 @@ func (b *Bot) apiTicketDo(ctx context.Context, r *http.Request, u webapp.User) (
 		return ownerTicket(t, u.ID), nil
 	case "human":
 		t, err = b.askHuman(ctx, id, u.ID)
+	case "sticker":
+		if t.Deleted {
+			return nil, apiErr{http.StatusConflict, "Автор удалил это обращение, ответить уже нельзя."}
+		}
+		if err := b.askSticker(t, u.ID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
 	case "status":
 		if t, err = b.setTicketStatus(id, u.ID, in.Status); err == nil && in.Owner {
 			return ownerTicket(t, u.ID), nil

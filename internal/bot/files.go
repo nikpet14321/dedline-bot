@@ -296,6 +296,9 @@ func (b *Bot) handlePrivate(ctx context.Context, m *tgbotapi.Message) bool {
 	case m.Document != nil || len(m.Photo) > 0:
 		b.takeFile(m)
 		return true
+	case m.Sticker != nil:
+		b.reply(m, "Стикер к вопросу о боте пришли после команды /support или ответом на моё сообщение об этом вопросе.")
+		return true
 	case m.Text != "" && !m.IsCommand():
 		return b.takeSubject(m) || b.takeFreeText(ctx, m, m.Text)
 	}

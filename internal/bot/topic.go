@@ -3,7 +3,7 @@ package bot
 // Тема группы, в которую пишет бот, и переезд группы на новый ID.
 //
 // Библиотека Telegram о темах не знает, поэтому номер темы достаём из обновлений сами (parseUpdates)
-// и сами добавляем его к сообщениям (sendMessage).
+// и сами добавляем его к сообщениям (sendMessage). Там же — то, чего она не знает о стикерах.
 
 import (
 	"context"
@@ -41,6 +41,10 @@ func parseUpdates(data []byte) ([]update, error) {
 					Name string `json:"name"`
 				} `json:"forum_topic_created"`
 			} `json:"reply_to_message"`
+			Sticker struct {
+				Thumbnail *tgbotapi.PhotoSize `json:"thumbnail"` // библиотека ждёт старое имя поля, thumb
+				IsVideo   bool                `json:"is_video"`
+			} `json:"sticker"`
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(data, &ups); err != nil {
@@ -54,6 +58,13 @@ func parseUpdates(data []byte) ([]update, error) {
 		out[i].Update = u
 		if m := raw[i].Message; m.IsTopic {
 			out[i].topic = topicRef{m.Thread, m.ReplyTo.Created.Name}
+		}
+		if u.Message != nil && u.Message.Sticker != nil {
+			st, more := u.Message.Sticker, raw[i].Message.Sticker
+			if more.Thumbnail != nil {
+				st.Thumbnail = more.Thumbnail
+			}
+			st.IsAnimated = st.IsAnimated || more.IsVideo // нам важно одно: картинка это или движется
 		}
 	}
 	return out, nil

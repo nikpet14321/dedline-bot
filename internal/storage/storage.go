@@ -170,7 +170,15 @@ type TicketMsg struct {
 	Text string    `json:"text"` // обычный текст, не HTML
 	At   time.Time `json:"at"`
 	// Скриншот: file_id в Telegram. Текста вместе с ним может не быть.
-	Photo string `json:"photo,omitempty"`
+	Photo   string   `json:"photo,omitempty"`
+	Sticker *Sticker `json:"sticker,omitempty"`
+}
+
+// Sticker — стикер в переписке. Сам он хранится в Telegram.
+type Sticker struct {
+	File  string `json:"file"`            // file_id
+	Pic   string `json:"pic,omitempty"`   // file_id картинки для приложения; пусто — показать нечего
+	Emoji string `json:"emoji,omitempty"` // какому эмодзи соответствует
 }
 
 // Settings — то, что владелец поменял в приложении. Пустое поле — берём значение из .env.
@@ -196,6 +204,8 @@ type Settings struct {
 	EditorLimit int `json:"editor_limit,omitempty"`
 
 	PulseOff bool `json:"pulse_off,omitempty"` // не слать никому сообщения об отметке на парах
+
+	Donate string `json:"donate,omitempty"` // страница автора на Boosty; пусто — кнопки «Поддержать автора» нет
 }
 
 // Notify — кому и о каких общих дедлайнах напоминать в личку.
