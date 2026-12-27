@@ -150,6 +150,8 @@ const ICONS = {
   search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13M20 20l-4.8-4.8',
   up: 'M12 19V6M6 11.5L12 5.5l6 6',
   photo: 'M4 6.5h16v12H4zM4 16l4.5-4.5 4 4 2.5-2.5 5 5M15.5 10.2v.1',
+  sticker: 'M12 20.5H7A3.5 3.5 0 0 1 3.5 17V7A3.5 3.5 0 0 1 7 3.5h10A3.5 3.5 0 0 1 20.5 7v5zM12 20.5v-5a3.5 3.5 0 0 1 3.5-3.5h5M8.5 9v.1M14 9v.1',
+  heart: 'M12 19.5S4 14.6 4 9.2a4.2 4.2 0 0 1 8-1.9 4.2 4.2 0 0 1 8 1.9c0 5.4-8 10.3-8 10.3z',
   left: 'M15 5l-7 7 7 7',
   right: 'M9 5l7 7-7 7',
 };
@@ -302,7 +304,7 @@ const hasDays = (from, n, w = group) => Array.from({ length: n }, (_, i) => w.da
 // Прошлые данные на устройстве: с ними приложение открывается сразу, а свежие догружаются следом.
 // Оценки, курсы и уведомления сюда не попадают.
 // Номер в CACHE меняй, когда меняется состав state: иначе новый код получит старые данные.
-const CACHE = 'cache-5', CACHE_DAYS = 5;
+const CACHE = 'cache-6', CACHE_DAYS = 5;
 const userId = (() => { try { return JSON.parse(new URLSearchParams(initData).get('user')).id; } catch { return 0; } })();
 
 function saveCache() {
@@ -902,7 +904,7 @@ const PAGES = {
   courses: ['Курсы СДО', 'Задания, файлы и тесты', pageCourses],
   bell: ['Уведомления СДО', 'То, что в колокольчике', pageBell],
   report: ['Отчёт за неделю', 'Счётчики с прошлого отчёта', pageReport],
-  settings: ['Настройки бота', 'Напоминания, тихие часы, ИИ, староста', pageSettings],
+  settings: ['Настройки бота', 'Напоминания, ИИ, староста, Boosty', pageSettings],
   status: ['Состояние бота', 'Проверки, ошибки, копии', pageStatus],
   access: ['Доступ к СДО', 'Cookie и автоперезаход', pageAccess],
 };
@@ -916,6 +918,7 @@ function viewMore() {
     h('header.head', h('h1', 'Ещё')),
     h('div.list', ['search', S.data.ai && 'ask', 'rules', 'notify', 'own', 'feed', 'look', 'about'].filter(Boolean).map(pageRow)),
     h('section', h('h2.title.bar', 'Обратная связь', num(S.data.unread)), h('div.list', ['support', 'ideas'].map(pageRow))),
+    S.data.donate && h('section', h('div.list', h('button.row.donate', { onclick: () => openLink(S.data.donate) }, h('span', 'Поддержать автора', h('small', 'Донат на Boosty, по желанию')), icon('heart', 20)))),
     u.admin && h('section', h('h2.title.bar', 'Для владельца'), h('div.list', ['inbox', 'settings', 'newsem', 'grades', 'courses', 'bell', 'report', 'status', 'access'].map(pageRow))),
     u.admin && h('section', h('h2.title.bar', 'Действия'), h('div.list',
       actionRow('Проверить всё сейчас', 'СДО, расписание, оценки', 'check'),
@@ -1221,6 +1224,15 @@ async function pageSettings() {
     const f = e.currentTarget.elements;
     act(e.currentTarget.querySelector('.btn'), async () => { if (await save({ quiet: f.from.value + '-' + f.to.value })) toast('Тихие часы сохранены', 'success'); });
   } }, h('div.two.even', h('label.field', h('span', 'Не писать с'), time('from', d.from)), h('label.field', h('span', 'до'), time('to', d.to))), h('button.btn.plain', { type: 'submit' }, 'Сохранить время'));
+  const donate = h('form.hours', { onsubmit: (e) => {
+    e.preventDefault();
+    const link = e.currentTarget.elements.donate.value;
+    act(e.currentTarget.querySelector('.btn'), async () => { // ошибку показываем под полем, чтобы ссылку можно было поправить
+      S.pages.settings = await api('settings', { donate: link });
+      toast(S.pages.settings.donate ? 'Ссылка сохранена' : 'Кнопка убрана', 'success'); await refresh();
+    });
+  } }, h('label.field', h('span', 'Ссылка на твою страницу'), h('input', { name: 'donate', inputmode: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', maxlength: 300, placeholder: 'boosty.to/имя', value: d.donate || '' })),
+  h('p.err', { role: 'alert' }), h('button.btn.plain', { type: 'submit' }, 'Сохранить ссылку'));
   const roleName = (id) => d.roles.find((r) => r.id === id)?.title;
   // Выбор роли. Староста один: предупреждаем, если роль перейдёт от другого человека.
   const rolePick = (p, choose) => {
@@ -1277,7 +1289,9 @@ async function pageSettings() {
       d.ai.on && d.ai.limits.map((l) => pick(l.title, l.choice, String, (v) => ({ limit: l.key, value: v }))))),
     h('section', h('h2.title.bar', 'Староста и замы'), h('div.list', d.editors.map(person), h('button.row', { onclick: add }, h('span.link', 'Добавить человека'))),
       !d.editors.some((p) => p.role === 'head') && h('p.note.bar', 'Староста не выбран, поэтому опрос о сдаче работ придёт тебе.')),
-    h('section', d.changed && h('button.btn.plain', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, 'Сбросить настройки?'), h('p.sub', 'Всё, что ты поменял на этом экране, вернётся к обычному. Староста и замы, тихие часы и лимит ИИ на группу снова возьмутся из .env, а роли нужно будет выбрать заново.'), h('p.err', { role: 'alert' }),
+    h('section', h('h2.title.bar', 'Поддержка автора'), h('div.list', donate),
+      h('p.note.bar', d.donate ? 'Кнопку «Поддержать автора» видят все во вкладке «Ещё». Чтобы её убрать, сотри ссылку и сохрани.' : 'Когда впишешь ссылку на Boosty, во вкладке «Ещё» у всех появится кнопка «Поддержать автора».')),
+    h('section', d.changed && h('button.btn.plain', { onclick: () => openSheet(h('h2', { id: 'sheet-title' }, 'Сбросить настройки?'), h('p.sub', 'Всё, что ты поменял на этом экране, вернётся к обычному. Староста и замы, тихие часы и лимит ИИ на группу снова возьмутся из .env, а роли нужно будет выбрать заново. Ссылка на Boosty сотрётся.'), h('p.err', { role: 'alert' }),
       h('button.btn', { onclick: (e) => act(e.currentTarget, async () => { if (await save({ reset: true })) { closeSheet(); toast('Настройки сброшены', 'success'); } }) }, 'Сбросить'),
       h('button.btn.plain', { onclick: closeSheet }, 'Оставить как есть')) }, 'Сбросить настройки'),
     h('p.empty', 'Действует сразу, перезапускать бота не нужно.')),
@@ -1347,7 +1361,7 @@ function pageLook() {
 
 const IDEA = { new: 'на рассмотрении', plan: 'в планах', done: 'сделано', no: 'отклонено' };
 const votes = (n) => count(n, 'голос', 'голоса', 'голосов');
-const msgLine = (m) => m.text || 'Скриншот';
+const msgLine = (m) => m.text || (m.sticker ? ((m.emoji || '') + ' Стикер').trim() : 'Скриншот');
 const ticketName = (t) => (t.kind === 'idea' ? 'Идея №' : 'Вопрос №') + t.num;
 const ticketState = (t, owner) => ticketStage(t, owner) + (t.deleted ? ' · удалено автором' : '');
 const ticketStage = (t, owner) => (t.kind === 'idea' ? IDEA[t.status] + (t.poll ? ' · ' + votes(t.votes || 0) : '') : t.status === 'closed' ? 'закрыт' : t.wait ? (owner ? 'ждёт ответа' : 'ждёт владельца') : t.msgs[t.msgs.length - 1].from === 'user' ? 'ИИ думает…' : owner ? 'отвечено' : 'есть ответ');
@@ -1375,8 +1389,8 @@ async function shrink(file) {
   return c.toDataURL('image/jpeg', 0.85);
 }
 
-// shotPicker — кнопка «Приложить скриншот» с предпросмотром. base64() — выбранная картинка для запроса.
-function shotPicker() {
+// shotPicker — кнопка «Приложить скриншот» с предпросмотром. base64() — выбранная картинка для запроса. more — кнопка рядом.
+function shotPicker(more) {
   let data = '';
   const box = h('div.pick'), err = h('p.err', { role: 'alert' });
   const file = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async () => {
@@ -1389,7 +1403,7 @@ function shotPicker() {
   } });
   const clear = () => { data = ''; draw(); };
   const draw = () => box.replaceChildren(...(data ? [h('img', { src: data, alt: 'Выбранный скриншот' }), h('button', { type: 'button', onclick: clear }, 'Убрать')]
-    : [h('button', { type: 'button', onclick: () => file.click() }, icon('photo', 20), 'Приложить скриншот')]));
+    : [h('button', { type: 'button', onclick: () => file.click() }, icon('photo', 20), 'Приложить скриншот'), more].filter(Boolean)));
   draw();
   return { el: h('div', box, file, err), base64: () => data.slice(data.indexOf(',') + 1), clear, set: (d) => { data = d; draw(); }, get: () => data };
 }
@@ -1414,6 +1428,29 @@ function shot(id, i) {
   else got.then((url) => { img.src = url; }, () => el.replaceChildren('Скриншот не загрузился'));
   return el;
 }
+
+// Стикер в переписке. Анимированный видно неподвижным, а если картинки нет, остаётся его эмодзи.
+function sticker(id, i, m) {
+  const name = msgLine(m), el = h('div.sticker', { role: 'img', 'aria-label': name });
+  const none = () => el.replaceChildren(m.emoji || name);
+  if (!m.photo) { none(); return el; }
+  const img = h('img', { alt: '' }), got = loadShot(id, i);
+  el.append(img);
+  if (typeof got === 'string') img.src = got;
+  else got.then((url) => { img.src = url; }, none);
+  return el;
+}
+
+// Стикеры отправляют в личке с ботом: набора стикеров у приложения нет, Telegram его не даёт.
+const stickerSheet = (id, unsent) => openSheet(h('h2', { id: 'sheet-title' }, 'Отправить стикер'),
+  h('p.sub', 'Бот напишет тебе в личку. Ответь на его сообщение стикером, и он появится в этой переписке.' + (unsent ? ' Приложение закроется, а недописанное сообщение пропадёт: лучше сначала отправь его.' : '')),
+  h('p.err', { role: 'alert' }),
+  h('button.btn', { onclick: (e) => act(e.currentTarget, async () => {
+    await api('tickets/' + id + '/sticker', {});
+    closeSheet();
+    if (S.data.bot && atLeast('6.1')) { tg.openTelegramLink('https://t.me/' + S.data.bot); tg.close(); } else toast('Бот ждёт стикер в личке', 'success');
+  }) }, 'Перейти в чат'),
+  h('button.btn.plain', { onclick: closeSheet }, 'Отмена'));
 
 async function ticketsPage(kind, button, none, middle) {
   const { mine } = await page('tickets'), list = mine.filter((t) => t.kind === kind);
@@ -1517,7 +1554,7 @@ async function pageTicket() {
     act(e.currentTarget.querySelector('.btn'), async () => { await send('publish', { text })(); delete S.pages.polls; closeSheet(); toast('Опубликовано', 'success'); });
   } }, h('h2', { id: 'sheet-title' }, 'Вынести на голосование'), h('p.sub', 'Бот напишет в группу. Имени автора там не будет, но проверь, что его не выдаёт сам текст.'),
   h('label.field', h('span', 'Что увидит группа'), h('textarea', { name: 'text', required: true, rows: 5, maxlength: 600 }, t.msgs[0].text)), h('p.err', { role: 'alert' }), h('button.btn', { type: 'submit' }, 'Опубликовать')));
-  const pick = shotPicker();
+  const pick = shotPicker(h('button', { type: 'button', onclick: () => stickerSheet(id, form.elements.text.value.trim() || pick.get()) }, icon('sticker', 20), 'Стикер'));
   const form = h('form.talk-form', { onsubmit: (e) => {
     e.preventDefault();
     const box = form.elements.text, text = box.value, photo = pick.base64(), was = pick.get();
@@ -1544,7 +1581,7 @@ async function pageTicket() {
     const y = form.isConnected ? form.getBoundingClientRect().top : Infinity;
     top.replaceChildren(...[
       h('p.note.bar', { role: 'status' }, cap(ticketState(t, owner))),
-      h('div.talk', t.msgs.map((m, i) => h('article.msg' + (m.from === own ? '.own' : ''), h('small', WHO[m.from] + ' · ' + stamp(m.at)), m.photo && shot(id, i), m.text && h('p', m.text)))),
+      h('div.talk', t.msgs.map((m, i) => h('article.msg' + (m.from === own ? '.own' : ''), h('small', WHO[m.from] + ' · ' + stamp(m.at)), m.sticker ? sticker(id, i, m) : m.photo && shot(id, i), m.text && h('p', m.text)))),
       !owner && open && last.from === 'ai' && !t.human && h('p.note.bar', 'ИИ может ошибаться. Если не помогло, позови владельца бота.'),
       owner && t.kind === 'idea' && h('div.seg', [['plan', 'В планы'], ['done', 'Сделано'], ['no', 'Отклонить']].map(([s, x]) =>
         h('button', { 'aria-pressed': String(t.status === s), onclick: (e) => act(e.currentTarget, send('status', { status: s })) }, x))),

@@ -322,12 +322,16 @@ details[open] > summary svg { transform: rotate(90deg); }
 #sheet .said .btn { margin-top: 0; min-height: 46px; padding: 10px 16px; }
 .near { margin: 14px 4px 8px; }
 /* скриншоты и голосование */
-.pick { margin: -4px 0 14px; display: flex; align-items: center; gap: 12px; }
+.pick { margin: -4px 0 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
 .pick button { display: inline-flex; align-items: center; gap: 8px; color: var(--link); font-size: 15px; padding: 8px 4px; }
 .pick img { width: 64px; height: 64px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line); }
 .shot { display: grid; place-items: center; width: 200px; max-width: 100%; height: 150px; margin: 5px 0; border-radius: 14px; overflow: hidden; background: var(--soft); color: var(--muted); font-size: 14px; }
 .shot img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
 .shot img:not([src]) { visibility: hidden; }
+.sticker { width: 128px; height: 128px; margin: 5px 0; display: grid; place-items: center; font-size: 64px; line-height: 1; }
+.sticker img { max-width: 100%; max-height: 100%; }
+.sticker img:not([src]) { visibility: hidden; }
+.row.donate svg { color: var(--link); }
 .full { display: block; width: 100%; height: auto; border-radius: var(--ri); margin-top: 12px; }
 .row.poll { align-items: flex-start; }
 .poll > span { overflow-wrap: anywhere; white-space: pre-wrap; }

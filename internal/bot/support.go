@@ -129,9 +129,9 @@ func (b *Bot) mustMember(id int64) error {
 func (m said) check(fresh bool) (said, error) {
 	m.text = strings.TrimSpace(m.text)
 	switch n := len([]rune(m.text)); {
-	case n == 0 && !m.hasPhoto():
+	case m.empty():
 		return said{}, apiErr{http.StatusBadRequest, "Напиши текст или приложи скриншот."}
-	case fresh && n < 3 && !m.hasPhoto():
+	case fresh && n < 3 && !m.hasPhoto() && m.sticker == nil:
 		return said{}, apiErr{http.StatusBadRequest, "Напиши чуть подробнее."}
 	case n > maxTicketText:
 		return said{}, apiErr{http.StatusBadRequest, fmt.Sprintf("Слишком длинно: можно до %d символов, а у тебя %d.", maxTicketText, n)}
@@ -187,8 +187,8 @@ func (b *Bot) openTicket(ctx context.Context, kind string, by *tgbotapi.User, an
 	err = b.store.Update(func(s *storage.State) {
 		s.TicketSeq++
 		t := &storage.Ticket{ID: s.TicketSeq, Num: s.NextTicketNum(kind), Kind: kind, UserID: by.ID, Updated: b.now(),
-			Msgs: []storage.TicketMsg{{From: fromUser, Text: msg.text, Photo: msg.photo, At: b.now()}}}
-		if kind == kindSupport && msg.photo != "" { // ИИ картинок не видит
+			Msgs: []storage.TicketMsg{msg.msg(fromUser, b.now())}}
+		if kind == kindSupport && msg.unseen() { // на это ИИ не ответит
 			t.Human, t.Wait = true, true
 		}
 		if kind == kindIdea {
@@ -261,11 +261,11 @@ func (b *Bot) userReply(ctx context.Context, user int64, id int, msg said) (*sto
 		}
 		if t.Kind == kindSupport {
 			t.Status = "" // закрытый вопрос открывается снова
-			t.Human = t.Human || msg.photo != ""
+			t.Human = t.Human || msg.unseen()
 		}
 		t.Unread, t.Archived = false, false // новое сообщение возвращает обращение из архива
 		t.Wait = t.Kind == kindIdea || t.Human
-		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromUser, Text: msg.text, Photo: msg.photo, At: b.now()})
+		t.Msgs = append(t.Msgs, msg.msg(fromUser, b.now()))
 		return nil
 	})
 	if err == nil && t.Wait {
@@ -387,7 +387,7 @@ func (b *Bot) ownerReply(id int, msg said) (t *storage.Ticket, delivered bool, e
 			t.Human, t.Status = true, ""
 		}
 		t.Wait, t.Unread = false, true
-		t.Msgs = append(t.Msgs, storage.TicketMsg{From: fromOwner, Text: msg.text, Photo: msg.photo, At: b.now()})
+		t.Msgs = append(t.Msgs, msg.msg(fromOwner, b.now()))
 		return nil
 	})
 	if err != nil {
@@ -719,6 +719,8 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 	msg := said{text: m.Text}
 	if n := len(m.Photo); n > 0 {
 		msg = said{text: m.Caption, photo: m.Photo[n-1].FileID}
+	} else if m.Sticker != nil {
+		msg = said{sticker: readSticker(m.Sticker)}
 	}
 	if a := b.albums[id]; a.album != "" && a.album == m.MediaGroupID { // остальные фото приходят отдельными сообщениями
 		b.submit(ctx, m, a, msg)
@@ -732,6 +734,8 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 			for _, t := range b.ticketsWhere(func(t *storage.Ticket) bool { return ticketTitle(t) == g[1]+" №"+g[2] }) {
 				a.ticket = t.ID
 			}
+		} else if n := stickerTicket(r); n != 0 {
+			a, ok = asking{ticket: n}, true // чужое обращение так не открыть: права проверит submit
 		}
 	}
 	if !ok || m.Document != nil && b.isEditorID(id) { // файл с домашкой важнее незаконченного вопроса
@@ -742,8 +746,8 @@ func (b *Bot) takeTicketText(ctx context.Context, m *tgbotapi.Message) bool {
 		b.takeRuleText(ctx, m, a.about, msg.text)
 		return true
 	}
-	if msg.text == "" && !msg.hasPhoto() {
-		b.reply(m, "Сюда можно прислать текст или скриншот. Скриншот отправь как фото, а не файлом.")
+	if msg.empty() {
+		b.reply(m, "Сюда можно прислать текст, скриншот или стикер. Скриншот отправь как фото, а не файлом.")
 		return true
 	}
 	if b.submit(ctx, m, a, msg) {
@@ -1016,7 +1020,7 @@ func (b *Bot) aiKnowledge() string {
 Личные дедлайны, файлы, поддержка и предложка доступны только участникам чата группы.
 Чтобы бот мог писать в личку, нужно один раз открыть её и нажать «Старт».
 Оценки, курсы и состояние бота видит только владелец.
-К вопросу и идее можно приложить скриншот: он сразу уходит владельцу бота.
+К вопросу и идее можно приложить скриншот или прислать стикер в чате с ботом: они сразу уходят владельцу бота.
 Идею для бота можно отправить командой /idea, можно анонимно. Удачные идеи владелец выносит на голосование группы, без имени автора: кнопка под сообщением в группе или «Ещё», «Предложка» в приложении.
 Свой вопрос или идею можно удалить: кнопка «Удалить» под сообщением бота или в самом обращении в приложении. У владельца бота переписка останется в архиве.`
 }

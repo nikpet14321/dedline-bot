@@ -1,7 +1,7 @@
 package bot
 
 // Настройки, которые владелец меняет в приложении: староста и зам, тихие часы, что и когда писать в группу
-// и ему самому, лимиты ИИ. Они важнее значений из .env и действуют сразу, без перезапуска.
+// и ему самому, лимиты ИИ, ссылка на Boosty. Они важнее значений из .env и действуют сразу, без перезапуска.
 // Токенов, cookie и ключей здесь быть не должно.
 
 import (
@@ -10,7 +10,9 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -324,6 +326,30 @@ func (b *Bot) saveSettings(fn func(s *storage.Settings)) error {
 	})
 }
 
+// ---------- поддержка автора ----------
+
+var boostyPath = regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9_-]+)*$`)
+
+// boostyLink приводит ссылку к виду https://boosty.to/имя. Кнопку видит вся группа, поэтому другие сайты
+// не подходят. Пустая строка — убрать кнопку.
+func boostyLink(s string) (string, bool) {
+	if s = strings.TrimSpace(s); s == "" {
+		return "", true
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.User != nil {
+		return "", false
+	}
+	host, path := strings.ToLower(u.Host), strings.TrimRight(u.Path, "/")
+	if host != "boosty.to" && host != "www.boosty.to" || len(path) > 200 || !boostyPath.MatchString(path) {
+		return "", false
+	}
+	return "https://boosty.to" + path, true // хвост после «?» — только метки, откуда пришли
+}
+
 // ---------- приложение ----------
 
 type personDTO struct {
@@ -372,7 +398,7 @@ func (b *Bot) apiSettings(context.Context, *http.Request, webapp.User) (any, err
 		"kinds": list(groupKinds), "owner": list(ownerKinds),
 		"marks": marks, "examMarks": examList, "night": !p.NightSilent,
 		"examHour": newChoice(b.examHour(), examHours), "scheduleDays": newChoice(b.scheduleDays(), scheduleSpan),
-		"ai": aiInfo, "changed": !reflect.DeepEqual(p, storage.Settings{}),
+		"ai": aiInfo, "donate": p.Donate, "changed": !reflect.DeepEqual(p, storage.Settings{}),
 	}, nil
 }
 
@@ -467,6 +493,8 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		AI           *bool  `json:"ai"`
 		Limit        string `json:"limit"` // ask, parse, editor или group
 		Value        int    `json:"value"`
+
+		Donate *string `json:"donate"` // страница на Boosty; пусто — убрать кнопку
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
@@ -530,6 +558,12 @@ func (b *Bot) apiSaveSettings(ctx context.Context, r *http.Request, u webapp.Use
 		change = func(s *storage.Settings) { s.ScheduleDays = override(*in.ScheduleDays, defScheduleDays) }
 	case in.AI != nil:
 		change = func(s *storage.Settings) { s.AIOff = !*in.AI }
+	case in.Donate != nil:
+		link, ok := boostyLink(*in.Donate)
+		if !ok {
+			return bad("Нужна ссылка на твою страницу Boosty, например boosty.to/имя.")
+		}
+		change = func(s *storage.Settings) { s.Donate = link }
 	case in.Limit != "":
 		top := maxUserLimit
 		if in.Limit == "group" {

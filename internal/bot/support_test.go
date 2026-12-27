@@ -131,7 +131,7 @@ func TestSupportChat(tt *testing.T) {
 	// Без ИИ вопрос сразу у владельца. Обычный текст без команды бот не трогает.
 	t.want(text(11, "/support"), "Поддержка", "Ответит владелец бота", "t:x")
 	t.want(text(11, "ок"), "чуть подробнее")
-	t.want(t.msg(11, tgbotapi.Message{Sticker: &tgbotapi.Sticker{FileID: "s"}}), "текст или скриншот")
+	t.want(t.msg(11, tgbotapi.Message{Voice: &tgbotapi.Voice{FileID: "v"}}), "текст, скриншот или стикер")
 	t.want(text(11, "где <файлы>?"), fmt.Sprintf("sendMessage|%d", adminID), "где &lt;файлы&gt;?", "sendMessage|11", "Вопрос №1</b> передал")
 	if got := text(11, "просто текст"); got != "" {
 		t.Errorf("ответил на обычный текст: %s", got)
