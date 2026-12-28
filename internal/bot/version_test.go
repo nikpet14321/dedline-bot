@@ -29,8 +29,14 @@ func TestReleases(tt *testing.T) {
 	t := newFilesTest(tt)
 	for id, owner := range map[int64]bool{999: false, 10: false, adminID: true} {
 		_, r := t.c.do(id, "GET", "/api/releases", "")
-		first := r["list"].([]any)[0].(map[string]any)
-		if _, got := first["owner"]; got != owner || first["version"] != version || len(first["items"].([]any)) == 0 {
+		list, got := r["list"].([]any), false
+		for _, x := range list { // не в каждой версии есть что-то только для владельца
+			if _, ok := x.(map[string]any)["owner"]; ok {
+				got = true
+			}
+		}
+		first := list[0].(map[string]any)
+		if got != owner || first["version"] != version || len(first["items"].([]any)) == 0 {
 			t.Errorf("что нового для %d: %v", id, first)
 		}
 	}

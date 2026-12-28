@@ -108,7 +108,8 @@ func (b *Bot) changeNotify(id int64, fn func(n *storage.Notify)) error {
 
 // takeNotify собирает напоминания одному человеку и отмечает их отправленными. Вызывать под блокировкой состояния.
 // В тихие часы, как и в группе, уходят только срочные, остальные ждут утра.
-func takeNotify(n *storage.Notify, ds map[string]*storage.Deadline, now time.Time, quiet bool) []reminderItem {
+// closed — что человек закрыл у себя, об этом молчим.
+func takeNotify(n *storage.Notify, ds map[string]*storage.Deadline, closed map[int64]int64, now time.Time, quiet bool) []reminderItem {
 	var items []reminderItem
 	live := map[string]int{}
 	for key, d := range ds {
@@ -116,7 +117,7 @@ func takeNotify(n *storage.Notify, ds map[string]*storage.Deadline, now time.Tim
 		if v := n.Sent[sent]; v > 0 && d.Time > now.Unix() {
 			live[sent] = v
 		}
-		if left := time.Unix(d.Time, 0).Sub(now); left > 0 && noRemind(d) { // если метку поменяют, старое не придёт
+		if left := time.Unix(d.Time, 0).Sub(now); left > 0 && (noRemind(d) || isClosed(closed, d)) { // если метку поменяют или дедлайн вернут, старое не придёт
 			live[sent] = max(live[sent], markReached(left, n.Marks))
 			continue
 		}
@@ -150,7 +151,7 @@ func (b *Bot) sendNotify(ctx context.Context, now time.Time) {
 	b.store.Update(func(s *storage.State) {
 		for id := range due {
 			if n := s.Notify[id]; n != nil {
-				due[id] = takeNotify(n, s.Deadlines, now, b.quietAt(now))
+				due[id] = takeNotify(n, s.Deadlines, s.Closed[id], now, b.quietAt(now))
 			}
 		}
 	})
@@ -164,7 +165,7 @@ func (b *Bot) sendNotify(ctx context.Context, now time.Time) {
 			continue
 		}
 		text, kb := reminderMessage("Напоминание о дедлайнах", items, b.cfg.Location, now)
-		kb.InlineKeyboard = append(kb.InlineKeyboard, row(btn("⚙️ Настроить", "n:home")))
+		kb.InlineKeyboard = append(kb.InlineKeyboard, closeRow(items), row(btn("⚙️ Настроить", "n:home")))
 		b.sendKB(ctx, id, text, kb) // мимо ленты событий: её видят все
 	}
 }
@@ -240,7 +241,7 @@ func check(on bool, text string) string {
 
 func (b *Bot) notifyScreen(id int64) screen {
 	n := b.notifyOf(id)
-	text := "🔔 <b>Личные уведомления</b>\n\nНапомню тебе в личку о дедлайнах группы. Предметы и время выбираешь сам, в группе ничего не меняется. О сроках работ, которые сдают лично 🏫, не напоминаю."
+	text := "🔔 <b>Личные уведомления</b>\n\nНапомню тебе в личку о дедлайнах группы. Предметы и время выбираешь сам, в группе ничего не меняется. О сроках работ, которые сдают лично 🏫, не напоминаю. О закрытых у тебя тоже."
 	extra := b.pulseRows(id)
 	if len(extra) > 0 {
 		text += "\n\n📲 Ещё пишу, когда на паре показывают QR для отметки. Это выключается отдельно."

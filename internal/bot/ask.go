@@ -75,6 +75,9 @@ func (b *Bot) askAI(ctx context.Context, user int64, text string) (answer, note 
 	if len(b.personalDeadlines(user)) > 0 {
 		note += " Твои личные дедлайны он не видит."
 	}
+	if len(b.closedOf(user)) > 0 {
+		note += " О том, что ты закрыл у себя, он не знает."
+	}
 	var stale bool
 	b.store.View(func(s *storage.State) { stale = s.SessionDead })
 	if stale || !b.hasSession() {

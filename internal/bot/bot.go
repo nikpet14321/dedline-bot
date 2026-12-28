@@ -551,7 +551,7 @@ func (b *Bot) helpText(admin bool) string {
 	}
 	t := `🤖 Бот дедлайнов РТУ МИРЭА
 
-/deadlines — ближайшие дедлайны из СДО
+/deadlines — ближайшие дедлайны из СДО. В личке сданное можно закрыть у себя
 /today — пары сегодня
 /tomorrow — пары завтра
 /week — расписание на неделю
@@ -655,7 +655,15 @@ func (b *Bot) deadlinesList(who int64, hide func(d *storage.Deadline) bool) stri
 		}
 	})
 	list = append(list, b.personalDeadlines(who)...)
+	total := len(list)
+	list = b.withoutClosed(list, who)
 	t := deadlinesByDay(list, loc, now)
+	if n := total - len(list); n > 0 {
+		if len(list) == 0 {
+			t = "📋 <b>Дедлайны</b>\n\n🎉 Всё закрыто."
+		}
+		t = strings.TrimRight(t, "\n") + fmt.Sprintf("\n\n☑️ Закрыто у тебя: %d\n", n)
+	}
 	if dead {
 		t += "\n⚠️ Нет доступа к СДО, список может быть неполным"
 		if !last.IsZero() {

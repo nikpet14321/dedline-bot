@@ -365,12 +365,15 @@ func (b *Bot) manualScreen(who int64, names bool) screen {
 	if len(list) == 0 {
 		return screen{"✍️ Своих дедлайнов нет.\n\n" + addHelp, nil}
 	}
-	loc := b.cfg.Location
+	loc, closed := b.cfg.Location, b.closedOf(who)
 	var sb strings.Builder
 	sb.WriteString("✍️ <b>Свои дедлайны</b>\n")
 	var rows [][]tgbotapi.InlineKeyboardButton
 	for _, d := range list {
 		fmt.Fprintf(&sb, "\n<b>№%d</b> %s", -d.ID, deadlineLine(d, loc, b.now()))
+		if isClosed(closed, d) {
+			sb.WriteString("\n   ☑️ закрыт у тебя")
+		}
 		if d.AddedBy != "" && names {
 			fmt.Fprintf(&sb, "\n   добавил(а): %s", esc(d.AddedBy))
 		}

@@ -359,7 +359,8 @@ const marksOf = (d) => (d.personal ? S.data.reminders : S.data.marks); // отм
 // Что приходит в группу в тихие часы.
 const nightNote = () => (S.data.night ? 'только за ' + S.data.night : 'ничего, всё утром');
 const schedSpan = () => ({ 1: 'на сегодня', 2: 'на сегодня и завтра' }[S.data.schedDays] || 'на ближайшие ' + count(S.data.schedDays, 'день', 'дня', 'дней'));
-const futureDeadlines = () => S.data.deadlines.filter((d) => d.time > now());
+// Закрытые у себя дедлайны видны только в фильтре «Закрытые», в поиске и среди личных.
+const futureDeadlines = (closed = false) => S.data.deadlines.filter((d) => d.time > now() && !!d.closed === closed);
 const urgency = (d) => { const s = d.time - now(); return s <= 86400 ? 'u-hot' : s <= 3 * 86400 ? 'u-warm' : 'u-calm'; };
 
 function fuse(d) {
@@ -369,13 +370,13 @@ function fuse(d) {
 
 function deadlineRow(d, withDay) {
   const [n, unit] = leftBig(d.time - now());
-  return h('button.dl.' + urgency(d), { onclick: () => deadlineSheet(d) },
+  return h('button.dl.' + (d.closed ? 'u-calm.done' : urgency(d)), { onclick: () => deadlineSheet(d) },
     h('span.left', h('b.num', String(n)), h('small', unit)),
     h('span', h('h3', d.name),
       d.course && h('p', d.course),
       h('p', withDay ? WD[wday(d.day)] + ', ' + dm(d.day) + ' в ' : 'До ', h('span.num', d.clock), d.kind === 'close' && ', тест закрывается', d.n && (d.personal ? ', личный' : ', от старосты')),
       d.place && h('span.place.p-' + d.place, PLACES[d.place][0]),
-      !noRemind(d) && fuse(d)));
+      d.closed ? h('span.place', 'Закрыт у тебя') : !noRemind(d) && fuse(d)));
 }
 
 // ---------- как сдавать: лично или из дома ----------
@@ -652,12 +653,12 @@ function weekList(days) {
 // ---------- экран «Дедлайны» ----------
 
 function viewDue() {
-  const all = futureDeadlines();
+  const all = futureDeadlines(), closed = futureDeadlines(true);
   const courses = [...new Set(all.filter((d) => !d.n).map((d) => d.course))].sort((a, b) => a.localeCompare(b, 'ru'));
   const fits = { 'p:in': inPerson, 'p:home': (d) => d.place === 'home' || d.place === 'both' };
-  const chips = [['all', 'Все'], ...[['p:in', 'Очно'], ['p:home', 'Из дома']].filter(([k]) => all.some(fits[k])), ...(all.some((d) => d.personal) ? [['own', 'Личные']] : []), ...(all.some((d) => d.n && !d.personal) ? [['shared', 'От старосты']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
+  const chips = [['all', 'Все'], ...[['p:in', 'Очно'], ['p:home', 'Из дома']].filter(([k]) => all.some(fits[k])), ...(all.some((d) => d.personal) ? [['own', 'Личные']] : []), ...(all.some((d) => d.n && !d.personal) ? [['shared', 'От старосты']] : []), ...(closed.length ? [['closed', 'Закрытые']] : []), ...(courses.length > 1 ? courses.map((c) => ['c:' + c, c]) : [])];
   if (!chips.some(([k]) => k === S.filter)) S.filter = 'all';
-  const list = all.filter((d) => S.filter === 'all' || (fits[S.filter] ? fits[S.filter](d) : S.filter === 'own' ? d.personal : S.filter === 'shared' ? d.n && !d.personal : 'c:' + d.course === S.filter));
+  const list = S.filter === 'closed' ? closed : all.filter((d) => S.filter === 'all' || (fits[S.filter] ? fits[S.filter](d) : S.filter === 'own' ? d.personal : S.filter === 'shared' ? d.n && !d.personal : 'c:' + d.course === S.filter));
   const groups = new Map();
   for (const d of list) groups.set(d.day, [...(groups.get(d.day) || []), d]);
   return [
@@ -666,7 +667,7 @@ function viewDue() {
     sdoWarning(),
     chips.length > 1 && h('div.chips', chips.map(([k, t]) => h('button.chip', { 'aria-pressed': String(S.filter === k), onclick: () => { buzz(); S.filter = k; render(); } }, t))),
     list.length ? [...groups].map(([k, ds]) => h('div.group', h('h2', cap(dayName(k)), h('span', rel(k))), h('div.list', ds.map((d) => deadlineRow(d)))))
-      : empty('Ближайших дедлайнов нет', 'Новое задание появится здесь, как только бот увидит его в СДО.'),
+      : closed.length ? empty('Всё закрыто', 'Закрытые дедлайны лежат в фильтре «Закрытые».') : empty('Ближайших дедлайнов нет', 'Новое задание появится здесь, как только бот увидит его в СДО.'),
   ];
 }
 
@@ -687,12 +688,17 @@ function deadlineSheet(d) {
   openSheet(
     h('h2', { id: 'sheet-title' }, d.name),
     h('p.sub', [d.course, d.kindText, d.addedBy && 'добавил(а) ' + d.addedBy].filter(Boolean).join(' · ')),
-    h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), !noRemind(d) && fuse(d)),
+    h('div.now.' + urgency(d), h('p.k', cap(dayName(d.day)) + ', ' + d.clock), h('p.big.num', s > 0 ? left(s) : 'Срок прошёл'), !d.closed && !noRemind(d) && fuse(d)),
     placeInfo(d),
-    !noRemind(d) && h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
-    h('p.note', noRemind(d) ? 'Эту работу сдают лично, поэтому о сроке бот не напоминает.' : d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : isMuted('remind') ? 'Напоминания в чат группы сейчас выключены.' : 'По этим отметкам бот напоминает в чате группы.', (d.personal || !isMuted('remind')) && !noRemind(d) && S.data.quiet && ' Ночью (' + S.data.quiet + ') — ' + (d.personal ? 'только за 3 часа и за час' : nightNote()) + '.'),
+    !d.closed && !noRemind(d) && h('ul.fuse-key', { 'aria-label': 'Напоминания' }, items),
+    h('p.note', d.closed ? 'Дедлайн закрыт у тебя, в личку бот о нём не напомнит.' + (d.personal ? '' : ' В чате группы напоминания остаются, они одни на всех.') : noRemind(d) ? 'Эту работу сдают лично, поэтому о сроке бот не напоминает.' : d.personal ? 'Этот дедлайн видишь только ты. По этим отметкам бот напомнит тебе в личку.' : isMuted('remind') ? 'Напоминания в чат группы сейчас выключены.' : 'По этим отметкам бот напоминает в чате группы.', !d.closed && (d.personal || !isMuted('remind')) && !noRemind(d) && S.data.quiet && ' Ночью (' + S.data.quiet + ') — ' + (d.personal ? 'только за 3 часа и за час' : nightNote()) + '.'),
     near,
-    !d.personal && !noRemind(d) && h('button.btn.plain', { onclick: () => { closeSheet(); openSub('notify'); } }, 'Напоминать мне в личку'),
+    h('p.err', { role: 'alert' }),
+    s > 0 && h('button.btn' + (d.closed ? '' : '.plain'), { onclick: (e) => act(e.currentTarget, async () => {
+      await api('deadlines/close', { key: d.key, closed: !d.closed });
+      closeSheet(); toast(d.closed ? 'Дедлайн снова в списке' : 'Закрыт у тебя. В личку бот о нём не напомнит', 'success'); await refresh();
+    }) }, d.closed ? 'Вернуть в список' : 'Уже сдано, закрыть у себя'),
+    !d.closed && !d.personal && !noRemind(d) && h('button.btn.plain', { onclick: () => { closeSheet(); openSub('notify'); } }, 'Напоминать мне в личку'),
     d.url && h('button.btn', { onclick: () => openLink(d.url) }, 'Открыть в СДО'),
     d.canEdit && h('button.btn', { onclick: () => deadlineForm(d) }, 'Изменить'),
     d.canEdit && h('button.btn.danger', { onclick: () => confirmDelete(d) }, 'Удалить дедлайн'));
@@ -972,7 +978,7 @@ async function pageSearch() {
     const words = plain(a.q).split(/\s+/).filter(Boolean), fits = (t) => words.every((w) => plain(t).includes(w));
     const subj = subjects.filter((s) => fits(s.title)), names = ours.filter(fits);
     // Бот присылает только общие и свои личные дедлайны, а файлы – только участникам группы.
-    const dls = words.length ? futureDeadlines().filter((d) => fits([d.name, d.course, d.personal && 'личный', d.place && PLACES[d.place][0]].filter(Boolean).join(' '))) : [];
+    const dls = words.length ? [...futureDeadlines(), ...futureDeadlines(true)].filter((d) => fits([d.name, d.course, d.personal && 'личный', d.place && PLACES[d.place][0]].filter(Boolean).join(' '))) : [];
     const docs = words.length ? (files || []).filter((f) => fits([f.title, f.subject, f.exam ? examKind(f.exam) + ' к экзамену' : 'Домашка', FILE_TYPES[f.type] || 'PDF'].join(' '))) : [];
     const own = dls.length + docs.length > 0;
     local.replaceChildren(...[
@@ -1098,12 +1104,12 @@ async function pageNotify() {
     d.pulse.length > 0 && h('section', h('h2.title.bar', 'Отметка на парах'),
       h('div.list', d.pulse.map((k) => switchRow(k.title, k.text, k.on, save({ pulse: k.id, set: !k.on })))),
       h('p.note.bar', 'Бот смотрит в «Пульс» во время пар. Сам он никого не отмечает.')),
-    h('p.note.bar', 'О личных дедлайнах бот напоминает всегда, по всем пяти отметкам. О работах с меткой «Сдать лично» не напоминает.'),
+    h('p.note.bar', 'О личных дедлайнах бот напоминает всегда, по всем пяти отметкам. О работах с меткой «Сдать лично» и о закрытых у тебя не напоминает.'),
   ];
 }
 
 function pageOwn() {
-  const own = futureDeadlines().filter((d) => d.personal);
+  const own = [...futureDeadlines(), ...futureDeadlines(true)].filter((d) => d.personal);
   return [own.length ? h('div.list', own.map((d) => deadlineRow(d, true))) : empty('Личных дедлайнов нет', 'Добавь то, о чём напомнить только тебе. Другие этого не увидят.'),
     h('section', h('button.btn', { onclick: addSheet }, 'Добавить свой'))];
 }

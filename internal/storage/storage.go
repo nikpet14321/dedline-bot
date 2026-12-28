@@ -295,6 +295,8 @@ type State struct {
 	Personal map[string]*Deadline `json:"personal,omitempty"`
 	// Личные уведомления об общих дедлайнах: Telegram ID → что выбрал человек.
 	Notify map[int64]*Notify `json:"notify,omitempty"`
+	// Что человек закрыл у себя раньше срока: Telegram ID → ID дедлайна → срок. Для остальных дедлайн остаётся.
+	Closed map[int64]map[int64]int64 `json:"closed,omitempty"`
 	// Номер последнего своего дедлайна (/add). Ключ в Deadlines и Personal — "m<номер>", ID — минус номер.
 	ManualSeq int `json:"manual_seq,omitempty"`
 
@@ -424,6 +426,9 @@ func (s *State) init() {
 	}
 	if s.Notify == nil {
 		s.Notify = map[int64]*Notify{}
+	}
+	if s.Closed == nil {
+		s.Closed = map[int64]map[int64]int64{}
 	}
 	if s.ExamSent == nil {
 		s.ExamSent = map[string]int{}
