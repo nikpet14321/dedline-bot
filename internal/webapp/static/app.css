@@ -176,6 +176,7 @@ a { color: var(--link); }
 .dl .left b { display: block; font-size: 25px; line-height: 1; font-weight: 800; letter-spacing: -.03em; }
 .dl .left small { font-size: 12.5px; }
 .dl h3 { font-size: 16.5px; font-weight: 650; line-height: 1.28; }
+.dl.done .left, .dl.done h3 { opacity: .55; }
 .dl p { font-size: 14px; color: var(--muted); margin-top: 2px; }
 .u-hot { --u: var(--hot); } .u-warm { --u: var(--warm); } .u-calm { --u: var(--link); }
 /* фитиль: пять напоминаний бота, сгоревшие — уже пройдены */
@@ -442,6 +443,7 @@ body.sync::after {
 :root[data-still] :is(*, ::before, ::after), :root[data-still] #view.enter > * { animation: none !important; transition: none !important; }
 /* как сдавать */
 .place { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 11px; font-size: 13px; line-height: 1.4; font-weight: 650; color: var(--ink); background: var(--soft); }
+.place + .place { margin-left: 6px; }
 .place.p-campus { background: color-mix(in srgb, var(--warm) 26%, transparent); }
 .place.p-both { background: linear-gradient(90deg, var(--soft) 45%, color-mix(in srgb, var(--warm) 30%, transparent) 70%); }
 .how { display: grid; gap: 6px; margin: 14px 4px; font-size: 15px; }

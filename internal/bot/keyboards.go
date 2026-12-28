@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 //	sh:12       — сделать личный дедлайн №12 общим
 //	t:…         — поддержка и предложка (см. support.go)
 //	f:…         — файлы с домашкой, см. files.go
+//	c:…         — закрыть дедлайн у себя, см. close.go
 //	n:…         — личные уведомления, см. notify.go
 //	p:…         — отметка на парах, см. pulse.go
 //	r:…         — как сдавать: лично или из дома, см. rules.go и survey.go
@@ -199,7 +201,7 @@ func (b *Bot) weekScreen(monday time.Time, who int64) screen {
 	if len(lessons) == 0 {
 		return screen{noSchedule, kb}
 	}
-	return screen{weekView(lessons, weeks, monday, now, b.cfg.Location, append(b.futureDeadlines(), b.personalDeadlines(who)...)), kb}
+	return screen{weekView(lessons, weeks, monday, now, b.cfg.Location, b.withoutClosed(append(b.futureDeadlines(), b.personalDeadlines(who)...), who)), kb}
 }
 
 // currentWeekMonday — понедельник «текущей» недели; в воскресенье это уже следующая.
@@ -225,7 +227,10 @@ func (b *Bot) deadlinesScreen(who int64) screen {
 	})
 	upcoming = append(upcoming, b.personalDeadlines(who)...)
 	sortDeadlines(upcoming)
-	rows := deadlineButtons(upcoming, loc, 5)
+	rows := deadlineButtons(b.withoutClosed(slices.Clone(upcoming), who), loc, 5)
+	if who != 0 && len(upcoming) > 0 {
+		rows = append(rows, row(btn("☑️ Закрыть сданное", "c:l:0")))
+	}
 	rows = append(rows, row(btn("🔄 Обновить", "dl"), btn("🗓 Сегодня", "d:today")))
 	return screen{fit(b.deadlinesText(who)), keyboard(rows...)}
 }
@@ -327,6 +332,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		return
 	case strings.HasPrefix(data, "n:"):
 		if sc, answer = b.notifyCallback(cq); sc.text == "" {
+			answer = cut(answer, 190)
+			return
+		}
+	case strings.HasPrefix(data, "c:"):
+		if sc, answer = b.closeCallback(cq); sc.text == "" {
 			answer = cut(answer, 190)
 			return
 		}

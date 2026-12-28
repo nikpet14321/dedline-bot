@@ -40,7 +40,8 @@ type deadlineDTO struct {
 	AddedBy  string `json:"addedBy,omitempty"`
 	Personal bool   `json:"personal,omitempty"` // видит только этот человек
 	CanEdit  bool   `json:"canEdit,omitempty"`
-	NoDM     bool   `json:"noDM,omitempty"` // напоминания не дойдут: человек не нажал «Старт» в личке
+	Closed   bool   `json:"closed,omitempty"` // человек закрыл его у себя
+	NoDM     bool   `json:"noDM,omitempty"`   // напоминания не дойдут: человек не нажал «Старт» в личке
 
 	Place     string      `json:"place,omitempty"` // как сдавать: campus, home, both; пусто — не указано
 	PlaceNote string      `json:"placeNote,omitempty"`
@@ -98,8 +99,10 @@ func (b *Bot) apiState(_ context.Context, _ *http.Request, u webapp.User) (any, 
 	list := append(b.futureDeadlines(), b.personalDeadlines(u.ID)...)
 	sortDeadlines(list)
 	names := !slices.ContainsFunc(list, func(d *storage.Deadline) bool { return d.AddedBy != "" }) || b.showNames(u.ID)
+	closed := b.closedOf(u.ID)
 	for _, d := range list {
 		x := b.deadlineDTO(d, u.ID)
+		x.Closed = isClosed(closed, d)
 		if !names { // кто добавил, видят только участники группы
 			x.AddedBy = ""
 		}

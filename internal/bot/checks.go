@@ -401,13 +401,16 @@ func (b *Bot) sendReminders(ctx context.Context) {
 		}
 		s.Week.Reminders += len(shared)
 		for _, it := range takeReminders(s.Personal, reminders, now, func(key string) bool { return quiet && !urgentReminder[key] }) {
-			personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
+			if !isClosed(s.Closed[it.d.OwnerID], &it.d) {
+				personal[it.d.OwnerID] = append(personal[it.d.OwnerID], it)
+			}
 		}
 		for key, d := range s.Personal {
 			if d.Time < now.Add(-48*time.Hour).Unix() {
 				delete(s.Personal, key) // давно прошёл — чистим
 			}
 		}
+		cleanClosed(s, now)
 	})
 	if len(shared) > 0 {
 		text, kb := reminderMessage("Напоминание о дедлайнах", shared, loc, now)
@@ -415,6 +418,7 @@ func (b *Bot) sendReminders(ctx context.Context) {
 	}
 	for id, items := range personal {
 		text, kb := reminderMessage("Напоминание о личных дедлайнах", items, loc, now)
+		kb.InlineKeyboard = append(kb.InlineKeyboard, closeRow(items))
 		b.sendKB(ctx, id, text, kb) // мимо ленты событий: её видят все
 	}
 	b.sendNotify(ctx, now)
